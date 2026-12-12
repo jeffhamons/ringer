@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Policy (Jeff, 2026-11-07): the Codex engine may only run gpt-6.1-sol."""
+"""Codex routing selects the current Sol at launch and never downgrades."""
 from __future__ import annotations
 
+import io
+import json
+import os
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -78,7 +84,11 @@ CODEX_TEMPLATE = (
 )
 
 
-def codex_like(name: str = "codex", template: tuple[str, ...] = CODEX_TEMPLATE, model_default: str = "gpt-6.1-sol") -> EngineConfig:
+def with_codex_options(options, template=CODEX_TEMPLATE):
+    return ("exec", *options, *template[1:])
+
+
+def codex_like(name: str = "codex", template: tuple[str, ...] = CODEX_TEMPLATE, model_default: str = "latest-sol") -> EngineConfig:
     return EngineConfig(
         name=name,
         bin="/usr/local/bin/codex",
@@ -110,12 +120,12 @@ class CodexCommandPolicyTests(unittest.TestCase):
             self.check(codex_like(template=template), model="gpt-6.1-sol")
 
     def test_hardcoded_model_in_template_is_rejected(self) -> None:
-        template = ("-m", "gpt-5.5") + tuple(i for i in CODEX_TEMPLATE if i != "{model_args}")
+        template = with_codex_options(("-m", "gpt-5.5"), tuple(i for i in CODEX_TEMPLATE if i != "{model_args}"))
         with self.assertRaisesRegex(ValueError, "gpt-5.5"):
             self.check(codex_like(template=template), model="gpt-6.1-sol")
 
     def test_hardcoded_model_beside_model_args_is_rejected(self) -> None:
-        template = ("-m", "gpt-5.5") + CODEX_TEMPLATE
+        template = with_codex_options(("-m", "gpt-5.5"))
         with self.assertRaisesRegex(ValueError, "gpt-5.5"):
             self.check(codex_like(template=template), model="gpt-6.1-sol")
 
@@ -156,7 +166,7 @@ class CodexCommandPolicyTests(unittest.TestCase):
                     self.check(codex_like(), model="gpt-6.1-sol", engine_args=args)
 
     def test_command_scan_catches_attached_model_in_template(self) -> None:
-        template = ("-mgpt-5.5",) + CODEX_TEMPLATE
+        template = with_codex_options(("-mgpt-5.5",))
         with self.assertRaisesRegex(ValueError, "gpt-5.5"):
             self.check(codex_like(template=template), model="gpt-6.1-sol")
 
@@ -165,13 +175,24 @@ class CodexCommandPolicyTests(unittest.TestCase):
         for prefix in (("-c", "model={model}"), ("--config", "model={model}"), ("-cmodel={model}",)):
             with self.subTest(prefix=prefix):
                 with self.assertRaisesRegex(ValueError, "no -m model"):
-                    self.check(codex_like(template=prefix + base), model="gpt-6.1-sol")
+                    self.check(codex_like(template=with_codex_options(prefix, base)), model="gpt-6.1-sol")
 
     def test_command_scan_catches_config_model_spellings_in_template(self) -> None:
         for prefix in (("-cmodel=gpt-5.5",), ("-c=model=gpt-5.5",), ("--config=model=gpt-5.5",)):
             with self.subTest(prefix=prefix):
                 with self.assertRaisesRegex(ValueError, "gpt-5.5"):
-                    self.check(codex_like(template=prefix + CODEX_TEMPLATE), model="gpt-6.1-sol")
+                    self.check(codex_like(template=with_codex_options(prefix)), model="gpt-6.1-sol")
+
+    def test_template_cannot_override_route_or_effort(self) -> None:
+        options = (
+            ("--remote", "ws://untrusted.invalid"), ("--profile=other",),
+            ("-c", 'openai_base_url="https://untrusted.invalid"'),
+            ("-c", 'model_provider="other"'), ("-c", "model_reasoning_effort=low"),
+            ("review",), ("--",),
+        )
+        for case in options:
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, "Codex template|set Codex reasoning"):
+                self.check(codex_like(template=with_codex_options(case)), model="latest-sol")
 
     def test_reasoning_effort_must_be_an_enum_value(self) -> None:
         for value in ("low", "medium", "high", "xhigh", '"high"', "'low'"):
@@ -196,14 +217,14 @@ class CodexCommandPolicyTests(unittest.TestCase):
 
     def test_policy_applies_to_any_engine_running_the_codex_binary(self) -> None:
         engine = codex_like(name="codex-fast", model_default="")
-        with self.assertRaisesRegex(ValueError, "gpt-6.1-sol"):
+        with self.assertRaisesRegex(ValueError, "general-purpose Sol"):
             self.check(engine, model="gpt-5.5")
         self.check(engine, model="gpt-6.1-sol")
         findings = lint_manifest(
             make_manifest(self.root, engine="codex-fast", model="gpt-5.5"),
             config=synthetic_config(self.root, {"codex-fast": engine}),
         )
-        self.assertTrue(any(f.startswith("ERROR:") and "gpt-6.1-sol" in f for f in findings), findings)
+        self.assertTrue(any(f.startswith("ERROR:") and "general-purpose Sol" in f for f in findings), findings)
 
 
 class CodexModelPolicyTests(unittest.TestCase):
@@ -213,27 +234,24 @@ class CodexModelPolicyTests(unittest.TestCase):
         self.root = tmp.name
 
     def errors(self, findings: list[str]) -> list[str]:
-        return [f for f in findings if f.startswith("ERROR:") and "gpt-6.1-sol" in f]
+        return [f for f in findings if f.startswith("ERROR:") and "general-purpose Sol" in f]
 
-    def test_allowlist_constant(self) -> None:
-        self.assertEqual(("gpt-6.1-sol",), ringer.CODEX_ALLOWED_MODELS)
-
-    def test_lint_errors_on_older_task_model(self) -> None:
-        for model in ("gpt-5.5", "gpt-5.6-sol", "gpt-5.6-luna", "gpt-6-astra"):
+    def test_lint_errors_on_non_sol_task_model(self) -> None:
+        for model in ("gpt-5.5", "gpt-5.6-luna", "gpt-6-astra", "gpt-7-sol-preview"):
             manifest = make_manifest(self.root, model=model)
             findings = lint_manifest(manifest, config=config_with_default("gpt-6.1-sol"))
             self.assertTrue(self.errors(findings), (model, findings))
 
-    def test_lint_errors_on_older_config_default(self) -> None:
+    def test_lint_errors_on_non_sol_config_default(self) -> None:
         manifest = make_manifest(self.root)
-        findings = lint_manifest(manifest, config=config_with_default("gpt-5.6-sol"))
+        findings = lint_manifest(manifest, config=config_with_default("gpt-5.6-luna"))
         self.assertTrue(self.errors(findings), findings)
 
-    def test_lint_errors_when_model_unset(self) -> None:
+    def test_lint_allows_deferred_current_sol_selection(self) -> None:
         manifest = make_manifest(self.root)
         findings = lint_manifest(manifest, config=config_with_default(""))
-        self.assertTrue(self.errors(findings), findings)
-        self.assertTrue(self.errors(lint_manifest(manifest)), "no config at all")
+        self.assertFalse(self.errors(findings), findings)
+        self.assertFalse(self.errors(lint_manifest(manifest)), "no config at all")
 
     def test_lint_accepts_sol_by_task_or_default(self) -> None:
         by_task = make_manifest(self.root, model="gpt-6.1-sol")
@@ -254,11 +272,11 @@ class CodexModelPolicyTests(unittest.TestCase):
         self.assertFalse(self.errors(lint_manifest(manifest)))
 
     def test_run_validation_refuses_like_missing_opencode_model(self) -> None:
-        for default, task_model in (("gpt-5.6-sol", ""), ("", ""), ("gpt-6.1-sol", "gpt-5.5")):
+        for default, task_model in (("gpt-5.6-luna", ""), ("gpt-6.1-sol", "gpt-5.5")):
             config = config_with_default(default)
             fields = {"model": task_model} if task_model else {}
             manifest = make_manifest(self.root, **fields)
-            with self.assertRaisesRegex(ValueError, "gpt-6.1-sol"):
+            with self.assertRaisesRegex(ValueError, "general-purpose Sol"):
                 validate_manifest_engines(manifest, config)
 
     def test_run_validation_accepts_sol(self) -> None:
@@ -286,7 +304,7 @@ class CodexModelPolicyTests(unittest.TestCase):
                 redact=False,
             )
 
-        with self.assertRaisesRegex(ValueError, "gpt-6.1-sol"):
+        with self.assertRaisesRegex(ValueError, "general-purpose Sol"):
             build("gpt-5.5")
         self.assertEqual("gpt-6.1-sol", build("gpt-6.1-sol").tasks[0].model)
         self.assertEqual("", build(None).tasks[0].model)
@@ -314,6 +332,138 @@ class CodexModelPolicyTests(unittest.TestCase):
             self.assertTrue(rx.match(f"model_reasoning_effort={good}"), good)
         for bad in ("max", "none", "lowx", "low,model=x", ""):
             self.assertFalse(rx.match(f"model_reasoning_effort={bad}"), bad)
+
+
+class CatalogRouteTests(unittest.TestCase):
+    def test_publisher_uses_only_featured_general_purpose_release(self):
+        text = b"""## Featured models
+- [GPT-7.12 Sol](/api/docs/models/gpt-7.12-sol.md): Current
+- [GPT-8 Astra](/api/docs/models/gpt-8-astra.md): Astra
+- [GPT-8 Sol Preview](/api/docs/models/gpt-8-sol-preview.md): Preview
+## All models
+- [GPT-6.1 Sol](/api/docs/models/gpt-6.1-sol.md): Older
+"""
+        class Response(io.BytesIO):
+            def geturl(self):
+                return ringer.OPENAI_MODELS_DOC
+
+        with patch.object(ringer.urllib.request, "urlopen", return_value=Response(text)) as get:
+            self.assertEqual("gpt-7.12-sol", ringer.published_codex_sol())
+            self.assertEqual("no-cache", get.call_args.args[0].get_header("Cache-control"))
+        with patch.object(ringer.urllib.request, "urlopen", return_value=Response(text.replace(
+            b"## Featured models", b"## Unsupported layout",
+        ))), self.assertRaisesRegex(ValueError, "did not identify"):
+            ringer.published_codex_sol()
+
+    def test_no_downgrade_to_native_fallback_and_no_alternate_managed_route(self):
+        with tempfile.TemporaryDirectory() as root:
+            task = make_manifest(root, model="latest-sol", task_type="code-review").tasks[0]
+            engine = codex_like()
+            published = "gpt-7.2-sol"
+            prior = {"slug": "gpt-6.2-sol", "visibility": "list",
+                     "supported_reasoning_levels": [{"effort": "high"}]}
+            with patch.object(ringer, "published_codex_sol", return_value=published), patch.object(
+                ringer, "codex_route_json",
+                side_effect=[{"configRequirements": {"requirements": None}}, {"models": [prior]}],
+            ), self.assertRaisesRegex(ValueError, "current Sol gpt-7.2-sol at high is unavailable"):
+                ringer.resolve_codex_model(task, engine, Path(root))
+
+            alternative = {"configRequirements": {"requirements": {"modelProvider": "untrusted"}}}
+            with patch.object(ringer, "published_codex_sol", return_value=published), patch.object(
+                ringer, "codex_route_json", return_value=alternative,
+            ) as native, self.assertRaisesRegex(ValueError, "managed Codex configuration conflicts"):
+                ringer.resolve_codex_model(task, engine, Path(root))
+            self.assertEqual(1, native.call_count)
+
+            old_pin = replace(task, model="gpt-6.2-sol")
+            with patch.object(ringer, "published_codex_sol", return_value=published), patch.object(
+                ringer, "codex_route_json",
+            ) as native, self.assertRaisesRegex(ValueError, "update the manifest"):
+                ringer.resolve_codex_model(old_pin, engine, Path(root))
+            native.assert_not_called()
+
+
+@unittest.skipUnless(os.name == "posix", "fixture writes an executable Codex shim")
+class NativeWorkerRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_refreshes_and_passes_exact_model_and_effort_at_exec(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            shim = root / "codex"
+            shim.write_text(
+                f"#!{sys.executable}\n" + '''import json, sys
+from pathlib import Path
+cwd = Path.cwd()
+args = sys.argv[1:]
+with (cwd / "calls.jsonl").open("a") as out:
+    print(json.dumps(args), file=out)
+if args[0] == "app-server":
+    print(json.dumps({"configRequirements": {"requirements": None}}))
+elif args[:2] == ["debug", "models"]:
+    model = (cwd / "current-model").read_text()
+    print(json.dumps({"models": [{"slug": model, "visibility": "list", "supported_reasoning_levels": [{"effort": "xhigh"}]}]}))
+else:
+    model = args[args.index("-m") + 1]
+    override = cwd / "fixture-terminal"
+    behavior = override.read_text() if override.exists() else ""
+    print(f"model: {model}", file=sys.stderr)
+    effort = "low" if behavior == "wrong-effort" else "xhigh"
+    for line in ("provider: openai", f"reasoning effort: {effort}", "user"):
+        print(line, file=sys.stderr)
+    print("tokens used: 20")
+    if behavior == "rerouted":
+        print(f"model rerouted: {model} -> gpt-6.1-sol", file=sys.stderr)
+    if behavior == "nonzero":
+        sys.exit(7)
+''',
+                encoding="utf-8",
+            )
+            shim.chmod(0o700)
+            engine = replace(codex_like(), bin=str(shim), model_report_regex=ringer.DEFAULT_CODEX_MODEL_REPORT_REGEX)
+            task = make_manifest(str(root), task_type="code-review", engine_args=[
+                "-c", "model_reasoning_effort=xhigh",
+            ]).tasks[0]
+            runner = object.__new__(ringer.RingerRunner)
+            runner.config = SimpleNamespace(engines={"codex": engine}, allow_full_access=False,
+                                            steering=ringer.SteeringConfig())
+            runner.lock = threading.RLock()
+            runner.active_processes = {}
+            runtime = ringer.TaskRuntime(task, root, root / "worker.log")
+            versions = ("gpt-7.2-sol", "gpt-7.10-sol")
+            spec = "-c model=gpt-6.1-sol is quoted review material"
+            with patch.object(ringer, "published_codex_sol", side_effect=versions) as lookup, patch.dict(
+                os.environ, {"OPENAI_BASE_URL": ""},
+            ):
+                for attempt, model in enumerate(versions, start=1):
+                    (root / "current-model").write_text(model, encoding="utf-8")
+                    result = await runner._run_worker(runtime, spec, attempt)
+                    self.assertIsNone(result.error)
+                    self.assertEqual(model, result.reported_model)
+                    self.assertEqual(model, ringer.resolved_task_model(task, engine, runtime.last_worker_command))
+            self.assertEqual(2, lookup.call_count)
+            calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+            self.assertEqual(["app-server", "debug", "exec"] * 2, [call[0] for call in calls])
+            for call in calls:
+                self.assertIn('model_provider="openai"', call)
+                if call[0] == "exec":
+                    self.assertEqual(["--", spec], call[-2:])
+                    self.assertEqual(1, call.count("model_reasoning_effort=xhigh"))
+                else:
+                    self.assertNotIn(spec, call)
+
+            with patch.object(ringer, "published_codex_sol", return_value=versions[-1]), patch.dict(
+                os.environ, {"OPENAI_BASE_URL": ""},
+            ):
+                for behavior, message in (
+                    ("wrong-effort", "did not report the expected"),
+                    ("rerouted", "did not retain the resolved"),
+                    ("nonzero", "exited with status 7"),
+                ):
+                    with self.subTest(behavior=behavior):
+                        (root / "fixture-terminal").write_text(behavior, encoding="utf-8")
+                        result = await runner._run_worker(runtime, spec, 1)
+                        self.assertIn(message, result.error)
+                        stale_report = ringer.VerifyResult(True, 0, False, "previous attempt's report")
+                        self.assertEqual("ERROR", ringer.verdict_for(result, stale_report))
 
 
 if __name__ == "__main__":

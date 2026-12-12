@@ -52,8 +52,18 @@ ENV_VAR_PREFIX = "RINGER"
 CONFIG_DIR_NAME = TOOL_NAME
 CONFIG_FILE_NAME = "config.toml"
 DEFAULT_ENGINE_NAME = "codex"
-# Jeff, 2026-11-07: the model should only use 6.1 sol, never weaker or older models.
-CODEX_ALLOWED_MODELS = ("gpt-6.1-sol",)
+CODEX_LATEST_SOL = "latest-sol"
+CODEX_SOL_MODEL = re.compile(r"gpt-[1-9][0-9]*(?:\.[0-9]+)*-sol\Z")
+OPENAI_MODELS_DOC = "https://developers.openai.com/api/docs/models.md"
+CODEX_CHATGPT_URL = "https://chatgpt.com/backend-api/"
+CODEX_FIRST_PARTY_ARGS = (
+    "-c", 'model_provider="openai"',
+    "-c", 'openai_base_url=""',
+    "-c", f'chatgpt_base_url="{CODEX_CHATGPT_URL}"',
+)
+CODEX_ROUTE_TIMEOUT_S = 10
+CODEX_REVIEW_TYPES = {"code-review", "plan-check", "spec-check"}
+CODEX_ROUTE_HEADER_BYTES = 16 * 1024
 DEFAULT_TIMEOUT_S = 900
 # Default budget for running a task's check command. Real build/test suites
 # routinely run 1-5 minutes; a task can raise this via the manifest's
@@ -1636,6 +1646,7 @@ def built_in_codex_engine() -> EngineConfig:
         sandbox_args=("--sandbox", "workspace-write"),
         token_regex=DEFAULT_TOKEN_REGEX,
         model_report_regex=DEFAULT_CODEX_MODEL_REPORT_REGEX,
+        model_default=CODEX_LATEST_SOL,
     )
 
 
@@ -2151,24 +2162,99 @@ def is_codex_engine(engine_name: str, engine: EngineConfig | None) -> bool:
     return engine is not None and Path(engine.bin).name == DEFAULT_ENGINE_NAME
 
 
+def is_codex_review(task: TaskSpec) -> bool:
+    return TASK_TYPE_ALIASES.get(task.task_type, task.task_type) in CODEX_REVIEW_TYPES
+
+
 def codex_model_policy_error(task: TaskSpec, config: AppConfig | None) -> str:
-    """Return why a codex task may not run, or "" when its model is allowed."""
+    """Check declaration shape offline. Freshness is enforced before each spawn."""
     engine = config.engines.get(task.engine) if config else None
     if not is_codex_engine(task.engine, engine):
         return ""
-    model = task.model or (engine.model_default if engine else "")
-    allowed = ", ".join(CODEX_ALLOWED_MODELS)
-    if not model:
-        return (
-            f"{task.key}: codex tasks must name {allowed} (set the task's \"model\" "
-            f"field or engines.codex.model_default); no model is set."
-        )
-    if model not in CODEX_ALLOWED_MODELS:
-        return (
-            f"{task.key}: codex model {model!r} is not allowed; the only allowed "
-            f"codex model is {allowed}."
-        )
+    model = task.model or (engine.model_default if engine else "") or CODEX_LATEST_SOL
+    if model != CODEX_LATEST_SOL and not CODEX_SOL_MODEL.fullmatch(model):
+        return f"{task.key}: Codex requires {CODEX_LATEST_SOL} or an exact general-purpose Sol slug."
     return ""
+
+
+def published_codex_sol() -> str:
+    """Use the publisher's current featured Sol, independently of CLI cache state."""
+    request = urllib.request.Request(
+        OPENAI_MODELS_DOC, headers={"Accept": "text/markdown", "Cache-Control": "no-cache"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=CODEX_ROUTE_TIMEOUT_S) as response:
+            if response.geturl() != OPENAI_MODELS_DOC:
+                raise ValueError("OpenAI model release catalog redirected")
+            raw = response.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise ValueError("OpenAI model release catalog is too large")
+        featured = re.search(
+            r"^## (?:Featured|Flagship) models\s*\n(.*?)(?=^## |\Z)", raw.decode("utf-8"), re.M | re.S,
+        )
+        slugs = re.findall(
+            r"^\s*- \[GPT-[0-9.]+ Sol\]\(/api/docs/models/(gpt-[0-9.]+-sol)\.md\)",
+            featured[1] if featured else "", re.M,
+        )
+    except (OSError, UnicodeError) as exc:
+        raise ValueError("OpenAI model release catalog unavailable") from exc
+    if len(slugs) != 1 or not CODEX_SOL_MODEL.fullmatch(slugs[0]):
+        raise ValueError("OpenAI model release catalog did not identify one current general-purpose Sol")
+    return slugs[0]
+
+
+def codex_route_json(engine: EngineConfig, taskdir: Path, *command: str) -> dict[str, Any]:
+    try:
+        result = subprocess.run(
+            [engine.bin, *command, *CODEX_FIRST_PARTY_ARGS],
+            cwd=taskdir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=CODEX_ROUTE_TIMEOUT_S, check=True,
+        )
+        payload = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("native Codex route metadata is unavailable") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("native Codex route metadata has an unexpected format")
+    return payload
+
+
+def resolve_codex_model(task: TaskSpec, engine: EngineConfig, taskdir: Path) -> tuple[str, str]:
+    """Resolve again just before launch, including retries and queued workers."""
+    if os.environ.get("OPENAI_BASE_URL"):
+        raise ValueError("custom OPENAI_BASE_URL conflicts with Ringer's first-party Codex route")
+    effort = effective_reasoning_effort_from_command(list(task.engine_args)) or "high"
+    if is_codex_review(task) and effort not in ("high", "xhigh"):
+        raise ValueError("Codex reviews require high or xhigh reasoning")
+    latest = published_codex_sol()
+    declared = task.model or engine.model_default or CODEX_LATEST_SOL
+    if declared not in (CODEX_LATEST_SOL, latest):
+        raise ValueError(f"Ringer Codex requires {latest}; update the manifest to {CODEX_LATEST_SOL} or {latest}")
+    startup = codex_route_json(engine, taskdir, "app-server", "--print-startup-config")
+    try:
+        requirements = startup["configRequirements"]["requirements"]
+        if requirements is None:
+            requirements = {}
+        provider = requirements.get("modelProvider")
+        allowed = requirements.get("allowedModelProviders")
+        managed = requirements.get("modelProviders") or {}
+        backend = requirements.get("chatgptBaseUrl")
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise ValueError("native Codex managed route could not be verified") from exc
+    if (provider not in (None, "openai")
+            or (allowed is not None and (not isinstance(allowed, list) or "openai" not in allowed))
+            or not isinstance(managed, dict) or "openai" in managed
+            or backend not in (None, CODEX_CHATGPT_URL)):
+        raise ValueError("managed Codex configuration conflicts with the first-party review route")
+    catalog = codex_route_json(engine, taskdir, "debug", "models")
+    try:
+        models = [row for row in catalog["models"] if row["slug"] == latest]
+        available = (len(models) == 1 and models[0]["visibility"] == "list"
+                     and effort in {level["effort"] for level in models[0]["supported_reasoning_levels"]})
+    except (KeyError, TypeError) as exc:
+        raise ValueError("native Codex model list could not be verified") from exc
+    if not available:
+        raise ValueError(f"current Sol {latest} at {effort} is unavailable in the native Codex catalog")
+    return latest, effort
 
 
 def lint_manifest(
@@ -11861,14 +11947,38 @@ class RingerRunner:
                     "but config allow_full_access is false"
                 ),
             )
-        cmd = build_worker_command(
-            engine,
-            taskdir=runtime.taskdir,
-            spec=spec,
-            full_access=runtime.task.full_access,
-            engine_args=runtime.task.engine_args,
-            model=runtime.task.model,
-        )
+        task = runtime.task
+        is_codex = is_codex_engine(task.engine, engine)
+        if is_codex:
+            try:
+                policy_error = codex_command_policy_error(task, engine)
+                if policy_error:
+                    raise ValueError(policy_error)
+                binary = shutil.which(engine.bin)
+                if binary is None:
+                    raise ValueError("native Codex executable unavailable")
+                engine = dataclass_replace(engine, bin=str(Path(binary).resolve()))
+                model, effort = await asyncio.to_thread(resolve_codex_model, task, engine, runtime.taskdir)
+            except ValueError as exc:
+                return WorkerResult(returncode=None, timed_out=False, tokens=None, error=str(exc))
+        else:
+            model = task.model
+
+        def command_for(prompt: str) -> list[str]:
+            command = build_worker_command(
+                engine, taskdir=runtime.taskdir, spec=prompt,
+                full_access=task.full_access, engine_args=task.engine_args, model=model,
+            )
+            if is_codex:
+                command[2:2] = CODEX_FIRST_PARTY_ARGS
+                # Retain caller effort if supplied. Otherwise override the host default.
+                if effective_reasoning_effort_from_command(list(task.engine_args)) is None:
+                    command[2:2] = ["-c", f"model_reasoning_effort={effort}"]
+                if command[-2] != "--":
+                    command.insert(len(command) - 1, "--")
+            return command
+
+        cmd = command_for(spec)
         command_spec = spec
         if self.config.steering.dir is not None:
             original_cmd = cmd
@@ -11898,14 +12008,7 @@ class RingerRunner:
                         f"version={profile.profile_version} rule_ids={shown_rules}\n"
                     )
                 if injected_spec != spec:
-                    cmd = build_worker_command(
-                        engine,
-                        taskdir=runtime.taskdir,
-                        spec=injected_spec,
-                        full_access=runtime.task.full_access,
-                        engine_args=runtime.task.engine_args,
-                        model=runtime.task.model,
-                    )
+                    cmd = command_for(injected_spec)
                     command_spec = injected_spec
             except Exception:
                 cmd = original_cmd
@@ -11916,6 +12019,9 @@ class RingerRunner:
                 runtime.steering = steering_state
             with contextlib.suppress(Exception):
                 append_text(log_path, steering_line)
+        if is_codex and effective_model_from_command(cmd[:-1], allow_attached=True) != model:
+            return WorkerResult(returncode=None, timed_out=False, tokens=None,
+                                error="Codex worker command did not bind the resolved current Sol")
         with self.lock:
             runtime.last_worker_command = list(cmd)
         display_cmd = [
@@ -11933,7 +12039,7 @@ class RingerRunner:
             f"[ringer.py] engine: {runtime.task.engine}\n"
             f"[ringer.py] command: {redact_secrets(shell_command_for_display(display_cmd))} < /dev/null\n",
         )
-        capture = RollingBytes(max_bytes=1_000_000)
+        capture = RollingBytes(max_bytes=1_000_000, head_bytes=CODEX_ROUTE_HEADER_BYTES if is_codex else 0)
         try:
             log_fh = log_path.open("ab")
         except OSError as exc:
@@ -11977,6 +12083,21 @@ class RingerRunner:
         )
         tokens = parse_worker_tokens(output_tail, engine)
         reported_model = parse_reported_model(output_tail, engine.model_report_regex)
+        route_error = None
+        if is_codex:
+            header = ANSI_RE.sub("", capture.head.decode("utf-8", errors="replace")).partition("\nuser\n")[0]
+            header_model = parse_reported_model(header, DEFAULT_CODEX_MODEL_REPORT_REGEX)
+            reported_model = header_model or reported_model
+            if capture.model_rerouted or (reported_model and reported_model != model):
+                route_error = f"native Codex did not retain the resolved current Sol ({model})"
+            elif is_codex_review(task) and not timed_out:
+                if proc.returncode != 0:
+                    route_error = f"native Codex review exited with status {proc.returncode}"
+                else:
+                    fields = dict(line.split(": ", 1) for line in header.splitlines() if ": " in line)
+                    if (header_model != model or fields.get("provider") != "openai"
+                            or fields.get("reasoning effort") != effort):
+                        route_error = "native Codex review did not report the expected model, provider and effort"
         engine_down_reason = (
             None
             if timed_out or proc.returncode == 0
@@ -12007,6 +12128,7 @@ class RingerRunner:
             timed_out=timed_out,
             tokens=tokens,
             reported_model=reported_model,
+            error=route_error,
             engine_down_reason=engine_down_reason,
             output_tail=worker_output_tail(output_tail),
             terminal_status=terminal_status,
@@ -12265,11 +12387,20 @@ class RingerRunner:
 
 
 class RollingBytes:
-    def __init__(self, max_bytes: int) -> None:
+    def __init__(self, max_bytes: int, head_bytes: int = 0) -> None:
         self.max_bytes = max_bytes
         self.data = bytearray()
+        self.head_bytes = head_bytes
+        self.head = bytearray()
+        self.model_rerouted = False
 
     def extend(self, chunk: bytes) -> None:
+        if self.head_bytes:
+            self.head.extend(chunk[:max(0, self.head_bytes - len(self.head))])
+            # Keep the previous chunk's suffix so a split native marker is detected.
+            if not self.model_rerouted:
+                fragment = bytes(self.data[-256:]) + chunk
+                self.model_rerouted = "model rerouted:" in ANSI_RE.sub("", fragment.decode("utf-8", errors="replace"))
         self.data.extend(chunk)
         overflow = len(self.data) - self.max_bytes
         if overflow > 0:
@@ -12845,7 +12976,7 @@ def parse_reported_model(text: str, model_report_regex: str | None) -> str | Non
     return value or None
 
 
-def effective_model_from_command(command: list[str]) -> str:
+def effective_model_from_command(command: list[str], *, allow_attached: bool = False) -> str:
     """Return the model selected by a composed worker argv, if present."""
     for index, item in enumerate(command):
         if item in {"-m", "--model"}:
@@ -12854,6 +12985,8 @@ def effective_model_from_command(command: list[str]) -> str:
             return command[index + 1]
         if item.startswith("--model="):
             return item.removeprefix("--model=")
+        if allow_attached and re.match(r"-m.+", item):
+            return item[2:]
     return ""
 
 
@@ -12887,10 +13020,14 @@ def resolved_task_model(
     engine: EngineConfig | None,
     command: list[str] | None = None,
 ) -> str:
+    is_codex = is_codex_engine(task.engine, engine)
+    argv_model = effective_model_from_command(command or [], allow_attached=is_codex)
+    if argv_model and is_codex:
+        return argv_model
     return (
         task.model
         or (engine.model_default if engine else "")
-        or effective_model_from_command(command or [])
+        or argv_model
     )
 
 
@@ -13044,13 +13181,13 @@ def codex_command_policy_error(task: TaskSpec, engine: EngineConfig) -> str:
     """Check the argv that will actually run, not just the declared model."""
     if not is_codex_engine(engine.name, engine):
         return ""
-    allowed = ", ".join(CODEX_ALLOWED_MODELS)
+    declared = task.model or engine.model_default or CODEX_LATEST_SOL
 
     args = list(task.engine_args)
     if any(codex_model_override(item) for item in args):
         return (
             f"{task.key}: codex engine_args may not set the model (-m/--model/-c model=); "
-            f"the only allowed codex model is {allowed}, set via the task's \"model\" field."
+            f"set {CODEX_LATEST_SOL} or an exact current Sol via the task's \"model\" field."
         )
     index = 0
     while index < len(args):
@@ -13062,7 +13199,7 @@ def codex_command_policy_error(task: TaskSpec, engine: EngineConfig) -> str:
         return (
             f"{task.key}: codex engine_args may only be -c model_reasoning_effort=... "
             f"(or -c sandbox_workspace_write.writable_roots=...); {item!r} could change the "
-            f"model or provider. The only allowed codex model is {allowed}."
+            "model or provider."
         )
     command = build_worker_command(
         engine,
@@ -13070,8 +13207,19 @@ def codex_command_policy_error(task: TaskSpec, engine: EngineConfig) -> str:
         spec="",
         full_access=task.full_access,
         engine_args=task.engine_args,
-        model=task.model,
+        model=declared,
     )
+    if len(command) < 3 or command[1] != "exec" or engine.args_template[-1:] != ("{spec}",):
+        return f"{task.key}: Codex routing requires a native exec template with the spec last."
+    worker_args = command[2:-1]
+    alternate_routes = {"--oss", "--local-provider", "--profile", "--remote", "--remote-auth-token-env",
+                        "--cloud", "--env", "--cyber-access-program", "review", "resume", "fork"}
+    if any(arg.split("=", 1)[0] in alternate_routes or arg.startswith("-p") for arg in worker_args):
+        return f"{task.key}: Codex template may not switch the provider, profile, subcommand or host."
+    if "--" in worker_args[:-1]:
+        return f"{task.key}: Codex template may only separate the options from the final spec."
+    if is_codex_review(task) and "--json" in worker_args:
+        return f"{task.key}: native Codex review needs the text startup route evidence."
     models = [
         command[i + 1] if i + 1 < len(command) else ""
         for i, item in enumerate(command)
@@ -13081,6 +13229,7 @@ def codex_command_policy_error(task: TaskSpec, engine: EngineConfig) -> str:
     # Only CLI model flags (above) satisfy the presence check; -c/--config
     # values below feed the rejection list only.
     config_models: list[str] = []
+    config_values: list[str] = []
     for i, item in enumerate(command):
         value = (
             command[i + 1] if item in {"-c", "--config"} and i + 1 < len(command)
@@ -13091,18 +13240,26 @@ def codex_command_policy_error(task: TaskSpec, engine: EngineConfig) -> str:
         found = re.match(r"\s*model\s*=\s*(.*)", value)
         if found:
             config_models.append(found.group(1).strip().strip("\"'"))
+        elif value:
+            config_values.append(value)
     if not models:
         return (
             f"{task.key}: codex command passes no -m model, so ~/.codex/config.toml would "
             f"pick the model; add {{model_args}} to engines.{engine.name}.args_template "
-            f"(allowed model: {allowed})."
+            f"(expected model selector: {declared})."
         )
-    bad = [m for m in models + config_models if m not in CODEX_ALLOWED_MODELS]
-    if bad:
+    if models != [declared] or config_models:
         return (
-            f"{task.key}: codex command would run model {bad[0]!r}; the only allowed "
-            f"codex model is {allowed}."
+            f"{task.key}: Codex command would run with conflicting models {models + config_models!r}; "
+            f"require one explicit {declared} selector."
         )
+    if any(not CODEX_ALLOWED_CONFIG_RE.fullmatch(value) and not value.startswith("sandbox_workspace_write.writable_roots=")
+           for value in config_values):
+        return f"{task.key}: Codex template contains an unsupported configuration override."
+    effort_count = sum(value.startswith("model_reasoning_effort=") for value in config_values)
+    task_effort_count = sum(arg.startswith("model_reasoning_effort=") for arg in args)
+    if effort_count != task_effort_count or effort_count > 1:
+        return f"{task.key}: set Codex reasoning effort once in task engine_args."
     return ""
 
 
@@ -13122,7 +13279,7 @@ def validate_manifest_engines(manifest: Manifest, config: AppConfig) -> None:
             raise ValueError(policy_error)
         requires_model = any("{model}" in item for item in engine.args_template)
         accepts_model = requires_model or "{model_args}" in engine.args_template
-        if requires_model and not (task.model or engine.model_default):
+        if requires_model and not (task.model or engine.model_default or is_codex_engine(task.engine, engine)):
             raise ValueError(
                 f"task {task.key}: engine {engine.name} needs a model — set the task's "
                 f"\"model\" field or engines.{engine.name}.model_default in config.toml"
@@ -13788,10 +13945,10 @@ def one_request_manifest(
 ) -> Manifest:
     engine_args: list[str] = []
     if engine == DEFAULT_ENGINE_NAME:
-        if model and model not in CODEX_ALLOWED_MODELS:
+        if model and model != CODEX_LATEST_SOL and not CODEX_SOL_MODEL.fullmatch(model):
             raise ValueError(
-                f"--model {model!r} is not allowed on the codex engine; the only "
-                f"allowed codex model is {', '.join(CODEX_ALLOWED_MODELS)}."
+                f"--model {model!r} is not allowed on Codex; use {CODEX_LATEST_SOL} "
+                "or an exact general-purpose Sol slug."
             )
         engine_args.extend(("-c", f"model_reasoning_effort={reasoning_effort}"))
     elif model and engine != "opencode":

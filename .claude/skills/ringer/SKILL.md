@@ -279,16 +279,16 @@ There is no default model. Do not pick from memory or from a candidate list.
    engine_args. Use the rung's model slug exactly: `deepseek-v4.1-flash-1017` and the
    bare `deepseek-v4.1-flash` alias are separate catalog entries. Effort is not a
    step-up: a first-try failure steps straight to the next model.
-4. Cross-cutting step-up is Grok while it has quota; on ENGINE_DOWN or quota
-   errors go to Codex (OpenAI harness) or Opus 5.5 (Claude harness). Codex
-   means only gpt-6.1-sol on the ChatGPT harness, never through opencode. Codex
-   and Grok are for planning and checking, except the step-up seats the routing
-   file lists. Under a
-   Claude orchestrator the Codex seat is Opus 5.5 through the opencode engine
-   (its OpenRouter slug). That seat is not the merge gate.
+4. Cross-cutting step-up is Grok while it has quota. On ENGINE_DOWN or quota
+   errors use an eligible seat from the routing file. For Codex use the native
+   OpenAI harness with `model: "latest-sol"`. Ringer checks the current
+   general-purpose Sol and requested effort at every attempt. A stale explicit
+   pin or unavailable current route blocks launch. Use `high` for routine
+   reviews and `xhigh` for high-risk reviews. The Claude orchestrator's Opus
+   planning and checking fallback retains its own route and merge gate.
 5. Never put a cheap rung on a weak check; the check decides what first-try
    pass means. Review rows from protocol-only checks are not review quality.
-6. Always pass `model` explicitly. At launch state class, rung, slug, effort,
+6. Always pass `model` explicitly. Use `latest-sol` for Codex. At launch state class, rung, slug, effort,
    status and n. A rung that is not runnable yet runs only as an audition
    manifest (paired lanes, same spec, same check).
 7. Audition results propose routing-file changes; Jeff approves them. Judge by
