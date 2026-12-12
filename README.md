@@ -131,6 +131,11 @@ request, caps the packet, and runs a single worker on it:
 ./ringer.py ask "..." --source src/ --source docs/ --dry-run   # show the packet, spend nothing
 ```
 
+For a Codex review through `ask`, pass `--review-risk routine` or `--review-risk high`.
+Ringer uses the current Sol with `high` or `xhigh` respectively. Use `high` risk when
+the review scope is uncertain. A workflow that requires a structured verdict or
+exact revision still needs its review manifest and checker.
+
 Repeat `--source` for more files or directories. `--state` takes a small file
 of settled decisions and is preferred over ordinary sources when the packet is
 tight. `--max-packet-bytes` sets the budget (default 16,000). `--dry-run`

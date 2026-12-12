@@ -189,6 +189,8 @@ class CodexCommandPolicyTests(unittest.TestCase):
             ("-c", 'openai_base_url="https://untrusted.invalid"'),
             ("-c", 'model_provider="other"'), ("-c", "model_reasoning_effort=low"),
             ("review",), ("--",), ("{spec}",), ("review={spec}",),
+            ("-C", "/tmp/elsewhere"), ("-C/tmp/elsewhere",), ("--cd=/tmp/elsewhere",),
+            ("--json",), ("--experimental-json",), ("--ignore-rules",),
         )
         for case in options:
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, "Codex template|set Codex reasoning"):
@@ -333,6 +335,18 @@ class CodexModelPolicyTests(unittest.TestCase):
         for bad in ("max", "none", "lowx", "low,model=x", ""):
             self.assertFalse(rx.match(f"model_reasoning_effort={bad}"), bad)
 
+    def test_ask_review_classification_sets_route_effort(self) -> None:
+        packet = ringer.ContextPacket(
+            text="review", packet_bytes=6, source_bytes=0, selected=(), skipped=()
+        )
+        for risk, expected in (("routine", "high"), ("high", "xhigh")):
+            task = ringer.one_request_manifest(
+                packet=packet, workdir=Path(self.root), engine="codex", timeout_s=60,
+                reasoning_effort=None, model="latest-sol", redact=False, review_risk=risk,
+            ).tasks[0]
+            self.assertEqual("code-review", task.task_type)
+            self.assertEqual(expected, ringer.codex_task_effort(task))
+
 
 class CatalogRouteTests(unittest.TestCase):
     def test_publisher_uses_only_featured_general_purpose_release(self):
@@ -384,6 +398,16 @@ class CatalogRouteTests(unittest.TestCase):
                 ringer.resolve_codex_model(old_pin, engine, Path(root))
             native.assert_not_called()
 
+            ahead = {"model": "gpt-7.10-sol",
+                     "supportedReasoningEfforts": [{"reasoningEffort": "xhigh"}]}
+            with patch.object(ringer, "published_codex_sol", return_value=published), patch.object(
+                ringer, "codex_route_json",
+                return_value={"configRequirements": {"requirements": None}},
+            ), patch.object(ringer, "native_codex_model_list", return_value=[ahead]), self.assertRaisesRegex(
+                ValueError, "catalogs disagree",
+            ):
+                ringer.resolve_codex_model(task, engine, Path(root))
+
     def test_review_effort_requires_a_routine_classification_for_high(self):
         task = make_manifest("/tmp", task_type="code-review").tasks[0]
         self.assertEqual("xhigh", ringer.codex_task_effort(task))
@@ -415,7 +439,7 @@ elif args[0] == "app-server":
     model = (cwd / "current-model").read_text()
     no_fresh_catalog = (cwd / "no-fresh-catalog").exists()
     if not no_fresh_catalog:
-        print(json.dumps({"target": "codex_otel.log_only", "fields": {
+        print(json.dumps({"target": "codex_otel.log_only", "timestamp": "2026-12-12T20:00:00Z", "fields": {
             "event.name": "codex.api_request", "endpoint": "/models", "auth.mode": "Chatgpt",
             "success": True, "http.response.status_code": 200}}), file=sys.stderr, flush=True)
     for line in sys.stdin:
@@ -436,13 +460,22 @@ elif args[0] == "app-server":
         }
         if "id" in msg:
             print(json.dumps({"id": msg["id"], "result": results[msg["method"]]}), flush=True)
+        if msg["method"] == "model/list":
+            if (cwd / "invalid-catalog-body").exists():
+                print(json.dumps({"level": "ERROR", "target": "codex_models_manager::manager"}),
+                      file=sys.stderr, flush=True)
+            else:
+                print(json.dumps({"target": "codex_models_manager::cache", "fields": {
+                    "message": "models cache: loaded cache file", "cache_path": "models_cache.json",
+                    "fetched_at": "2026-12-12 20:00:00.001 UTC"}}), file=sys.stderr, flush=True)
 else:
     model = args[args.index("-m") + 1]
     override = cwd / "fixture-terminal"
     behavior = override.read_text() if override.exists() else ""
     print(f"model: {model}", file=sys.stderr)
     effort = "low" if behavior == "wrong-effort" else "xhigh"
-    for line in ("provider: openai", f"reasoning effort: {effort}", "user"):
+    workdir = "/tmp/elsewhere" if behavior == "wrong-workdir" else cwd
+    for line in ("provider: openai", f"reasoning effort: {effort}", f"workdir: {workdir}", "user"):
         print(line, file=sys.stderr)
     print(args[-1], file=sys.stderr)
     if behavior == "rerouted":
@@ -502,12 +535,16 @@ else:
             ):
                 (root / "fixture-terminal").write_text("stale-output", encoding="utf-8")
                 result = await runner._run_worker(runtime, spec, 1)
-                self.assertIn("did not refresh every declared output", result.completion_error)
+                stale_report = ringer.VerifyResult(True, 0, False, "previous attempt's report")
+                self.assertFalse(ringer.verify_fresh_worker_outputs(result, stale_report).ok)
                 runtime.task = replace(runtime.task, task_type="")
                 result = await runner._run_worker(runtime, spec, 1)
-                self.assertIn("did not refresh every declared output", result.completion_error)
+                self.assertFalse(ringer.verify_fresh_worker_outputs(result, stale_report).ok)
+                (root / "output.txt").write_text("fresh verifier export", encoding="utf-8")
+                self.assertTrue(ringer.verify_fresh_worker_outputs(result, stale_report).ok)
                 for behavior, message in (
                     ("wrong-effort", "did not report the expected"),
+                    ("wrong-workdir", "did not report the expected"),
                     ("rerouted", "did not retain the resolved"),
                     ("events-lost", "dropped worker events"),
                 ):
@@ -533,6 +570,10 @@ else:
                     result = await runner._run_worker(runtime, spec, 1)
                 self.assertIn("timed out gathering model evidence", result.error)
                 (root / "no-fresh-catalog").unlink()
+                (root / "invalid-catalog-body").touch()
+                result = await runner._run_worker(runtime, spec, 1)
+                self.assertIn("could not refresh its model catalog", result.error)
+                (root / "invalid-catalog-body").unlink()
 
             def budget_stopped():
                 runner.stop_reason = "test budget"

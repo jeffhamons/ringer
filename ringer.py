@@ -2194,6 +2194,8 @@ def codex_model_policy_error(task: TaskSpec, config: AppConfig | None) -> str:
     model = task.model or (engine.model_default if engine else "") or CODEX_LATEST_SOL
     if model != CODEX_LATEST_SOL and not CODEX_SOL_MODEL.fullmatch(model):
         return f"{task.key}: Codex requires {CODEX_LATEST_SOL} or an exact general-purpose Sol slug."
+    if is_codex_review(task) and not task.expect_files:
+        return f"{task.key}: declare the Codex review report in expect_files."
     try:
         codex_task_effort(task)
     except ValueError as exc:
@@ -2227,6 +2229,10 @@ def published_codex_sol() -> str:
     return slugs[0]
 
 
+def codex_sol_release(slug: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in slug.removeprefix("gpt-").removesuffix("-sol").split("."))
+
+
 def codex_route_process(engine: EngineConfig, taskdir: Path, *command: str) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
@@ -2254,7 +2260,11 @@ def native_codex_model_list(engine: EngineConfig, taskdir: Path) -> list[dict[st
     with subprocess.Popen(
         [engine.bin, "app-server", "--listen", "stdio://", *CODEX_FIRST_PARTY_ARGS],
         cwd=taskdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env={**os.environ, "LOG_FORMAT": "json", "RUST_LOG": "codex_otel.log_only=info"},
+        env={
+            **os.environ,
+            "LOG_FORMAT": "json",
+            "RUST_LOG": "codex_otel.log_only=info,codex_models_manager=info",
+        },
     ) as proc:
         def lines(stream: Any) -> Iterable[bytes]:
             pending = bytearray()
@@ -2273,6 +2283,14 @@ def native_codex_model_list(engine: EngineConfig, taskdir: Path) -> list[dict[st
                 pending.extend(chunk)
 
         responses = lines(proc.stdout)
+
+        def model_events() -> Iterable[tuple[dict[str, Any], dict[str, Any]]]:
+            for line in lines(proc.stderr):
+                event = json.loads(line)
+                if (event.get("level") == "ERROR"
+                        and event.get("target", "").startswith("codex_models_manager::")):
+                    raise ValueError("native Codex could not refresh its model catalog")
+                yield event, event.get("fields", {})
 
         def request(method: str, params: dict[str, Any], request_id: int | None = None) -> Any:
             message = {"method": method, "params": params}
@@ -2306,21 +2324,31 @@ def native_codex_model_list(engine: EngineConfig, taskdir: Path) -> list[dict[st
                 raise ValueError("Ringer's native Codex route requires a ChatGPT sign-in")
             # model/list can use a warm cache. Wait for this freshly started
             # server's own authenticated network refresh before asking for the
-            # rows. Its catalog lock serializes the list with publication.
-            for line in lines(proc.stderr):
-                event = json.loads(line)
-                fields = event.get("fields", {})
+            # rows. The lock serializes the list with publication.
+            events = model_events()
+            for event, fields in events:
                 if (event.get("target") == "codex_otel.log_only"
                         and fields.get("event.name") == "codex.api_request"
                         and fields.get("endpoint") == "/models"
                         and fields.get("auth.mode") == "Chatgpt"
                         and fields.get("success") is True
                         and fields.get("http.response.status_code") == 200):
+                    refreshed_after = datetime.fromisoformat(event["timestamp"])
                     break
             models = request("model/list", {"modelProvider": "openai", "includeHidden": False}, 4)
             if models.get("nextCursor") is not None or not isinstance(models["data"], list):
                 raise ValueError("native Codex did not return a complete model list")
-            return models["data"]
+            # A transport 200 can precede a failed body decode. Require the
+            # native list to observe a published catalog at or after that
+            # response, and reject a warm snapshot or native decode error.
+            for event, fields in events:
+                if (event.get("target") == "codex_models_manager::cache"
+                        and fields.get("message") == "models cache: loaded cache file"
+                        and Path(fields["cache_path"]).name == "models_cache.json"):
+                    fetched_at = datetime.fromisoformat(fields["fetched_at"].replace(" UTC", "+00:00"))
+                    if fetched_at >= refreshed_after:
+                        return models["data"]
+            raise ValueError("native Codex did not publish a fresh model catalog")
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -2359,6 +2387,9 @@ def resolve_codex_model(task: TaskSpec, engine: EngineConfig, taskdir: Path) -> 
         raise ValueError("managed Codex configuration conflicts with the first-party review route")
     try:
         catalog = native_codex_model_list(engine, taskdir)
+        if any(CODEX_SOL_MODEL.fullmatch(row["model"])
+               and codex_sol_release(row["model"]) > codex_sol_release(latest) for row in catalog):
+            raise ValueError("OpenAI's release and native Codex catalogs disagree about the newest Sol")
         models = [row for row in catalog if row["model"] == latest]
         supported = (len(models) == 1
                      and effort in {level["reasoningEffort"] for level in models[0]["supportedReasoningEfforts"]})
@@ -2893,6 +2924,7 @@ class WorkerResult:
     terminal_num_turns: int | None = None
     route_verified: bool | None = None
     completion_error: str | None = None
+    outputs_before: tuple[tuple[Path, tuple[int, int, int, int] | None], ...] = ()
 
 
 def review_output_stamp(path: Path) -> tuple[int, int, int, int] | None:
@@ -2910,6 +2942,17 @@ class VerifyResult:
     check_timed_out: bool
     raw_output_excerpt: str
     missing_files: tuple[str, ...] = ()
+
+
+def verify_fresh_worker_outputs(worker: WorkerResult, verify: VerifyResult) -> VerifyResult:
+    if not verify.ok or worker.error or worker.completion_error:
+        return verify
+    unchanged = [path.name for path, stamp in worker.outputs_before
+                 if review_output_stamp(path) in (None, stamp)]
+    if not unchanged:
+        return verify
+    message = f"[ringer] declared outputs not refreshed: {', '.join(unchanged)}"
+    return dataclass_replace(verify, ok=False, raw_output_excerpt=f"{message}\n{verify.raw_output_excerpt}"[:2000])
 
 
 class ProcessTree:
@@ -11816,6 +11859,7 @@ class RingerRunner:
                 # runs, so a budget cannot be overshot by a slow verification.
                 await self._check_budget()
                 verify = await self.verifier.verify(runtime.task, runtime.taskdir)
+                verify = verify_fresh_worker_outputs(worker, verify)
                 verdict = verdict_for(worker, verify)
                 with self.lock:
                     runtime.last_check_returncode = verify.check_returncode
@@ -12144,10 +12188,10 @@ class RingerRunner:
         if is_codex and effective_model_from_command(cmd[:-1], allow_attached=True) != model:
             return WorkerResult(returncode=None, timed_out=False, tokens=None,
                                 error="Codex worker command did not bind the resolved current Sol")
-        expected_before = {}
+        expected_before = ()
         if is_codex:
             paths = [Verifier._expect_file_path(runtime.taskdir, name) for name in task.expect_files]
-            expected_before = {path: review_output_stamp(path) for path in paths}
+            expected_before = tuple((path, review_output_stamp(path)) for path in paths)
         with self.lock:
             if is_codex and self.stop_reason is not None:
                 return WorkerResult(returncode=None, timed_out=False, tokens=None,
@@ -12234,7 +12278,9 @@ class RingerRunner:
             fields = dict(line.split(": ", 1) for line in header.splitlines() if ": " in line)
             route_report_matches = (capture.codex_echo_matched and header_model == model
                                     and fields.get("provider") == "openai"
-                                    and fields.get("reasoning effort") == effort)
+                                    and fields.get("reasoning effort") == effort
+                                    and bool(fields.get("workdir"))
+                                    and Path(fields["workdir"]).resolve() == runtime.taskdir.resolve())
             route_verified = (route_report_matches and completed_message and bool(tokens)
                               and not capture.model_rerouted and not capture.codex_events_lost)
             if capture.codex_events_lost:
@@ -12245,11 +12291,9 @@ class RingerRunner:
                 if proc.returncode != 0:
                     completion_error = f"native Codex exited with status {proc.returncode}"
                 elif not route_report_matches or not tokens:
-                    route_error = "native Codex did not report the expected model, provider and effort"
+                    route_error = "native Codex did not report the expected model, provider, effort and workdir"
                 elif not completed_message:
                     completion_error = "native Codex did not produce a fresh completed turn"
-                elif any(review_output_stamp(path) in (None, stamp) for path, stamp in expected_before.items()):
-                    completion_error = "native Codex did not refresh every declared output"
         engine_down_reason = (
             None
             if timed_out or proc.returncode == 0
@@ -12290,6 +12334,7 @@ class RingerRunner:
             terminal_num_turns=terminal_num_turns,
             route_verified=route_verified,
             completion_error=completion_error,
+            outputs_before=expected_before,
         )
 
     async def _tee_stream(
@@ -13412,14 +13457,25 @@ def codex_command_policy_error(task: TaskSpec, engine: EngineConfig) -> str:
         return f"{task.key}: Codex template requires exactly one spec placeholder as the final native exec argument."
     worker_args = command[2:-1]
     alternate_routes = {"--oss", "--local-provider", "--profile", "--remote", "--remote-auth-token-env",
-                        "--cloud", "--env", "--cyber-access-program", "review", "resume", "fork"}
+                        "--cloud", "--env", "--cyber-access-program", "--ignore-rules",
+                        "review", "resume", "fork"}
     if any(arg.split("=", 1)[0] in alternate_routes or arg.startswith("-p") for arg in worker_args):
         return f"{task.key}: Codex template may not switch the provider, profile, subcommand or host."
     if "--" in worker_args[:-1]:
         return f"{task.key}: Codex template may only separate the options from the final spec."
-    evidence_options = {"--json", "--color", "--output-last-message", "-o"}
+    def sets_cwd(arg: str) -> bool:
+        return arg.startswith("-C") or arg.split("=", 1)[0] == "--cd"
+
+    cwd_options = [(i, arg) for i, arg in enumerate(engine.args_template[1:-1], start=1) if sets_cwd(arg)]
+    if sum(sets_cwd(arg) for arg in worker_args) != len(cwd_options) or len(cwd_options) > 1 or any(
+        arg != "--cd={taskdir}"
+        and (arg not in {"-C", "--cd"} or engine.args_template[i + 1] != "{taskdir}")
+        for i, arg in cwd_options
+    ):
+        return f"{task.key}: Codex template can only set the directory to {{taskdir}}."
+    evidence_options = {"--json", "--experimental-json", "--color", "--output-last-message", "-o"}
     if any(arg.split("=", 1)[0] in evidence_options or arg.startswith("-o") for arg in worker_args):
-        return f"{task.key}: native Codex workers require Ringer-managed route and completion evidence."
+        return f"{task.key}: Codex template requires Ringer-managed route and completion evidence."
     models = [
         command[i + 1] if i + 1 < len(command) else ""
         for i, item in enumerate(command)
@@ -14139,9 +14195,10 @@ def one_request_manifest(
     workdir: Path,
     engine: str,
     timeout_s: int,
-    reasoning_effort: str,
+    reasoning_effort: str | None,
     model: str | None,
     redact: bool,
+    review_risk: str = "",
 ) -> Manifest:
     engine_args: list[str] = []
     if engine == DEFAULT_ENGINE_NAME:
@@ -14150,7 +14207,9 @@ def one_request_manifest(
                 f"--model {model!r} is not allowed on Codex; use {CODEX_LATEST_SOL} "
                 "or an exact general-purpose Sol slug."
             )
-        engine_args.extend(("-c", f"model_reasoning_effort={reasoning_effort}"))
+        effort = reasoning_effort or (None if review_risk else "low")
+        if effort:
+            engine_args.extend(("-c", f"model_reasoning_effort={effort}"))
     elif model and engine != "opencode":
         raise ValueError("--model is supported only by the codex and opencode engines")
     return Manifest(
@@ -14178,7 +14237,8 @@ def one_request_manifest(
                     "answer.md exists and is not empty; this does not prove "
                     "that the answer is correct"
                 ),
-                task_type="one-request",
+                task_type="code-review" if review_risk else "one-request",
+                review_risk=review_risk,
             ),
         ),
     )
@@ -14281,6 +14341,7 @@ def run_one_request(config: AppConfig, args: argparse.Namespace) -> int:
         reasoning_effort=args.reasoning_effort,
         model=args.model,
         redact=args.redact,
+        review_risk=getattr(args, "review_risk", "") or "",
     )
     lint_findings = lint_manifest(
         manifest,
@@ -14912,8 +14973,11 @@ def build_parser() -> argparse.ArgumentParser:
     ask_parser.add_argument(
         "--reasoning-effort",
         choices=ASK_REASONING_EFFORT_CHOICES,
-        default="low",
-        help="Codex reasoning effort (default: low)",
+        help="Codex reasoning effort (default: low for Q&A, high or xhigh for reviews)",
+    )
+    ask_parser.add_argument(
+        "--review-risk", choices=("routine", "high"),
+        help="Classify a review so Codex enforces its required reasoning effort",
     )
     ask_parser.add_argument(
         "--timeout-s",
