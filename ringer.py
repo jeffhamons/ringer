@@ -56,6 +56,10 @@ DEFAULT_ENGINE_NAME = "codex"
 CODEX_LATEST_SOL = "latest-sol"
 CODEX_SOL_MODEL = re.compile(r"gpt-[1-9][0-9]*(?:\.[0-9]+)*-sol\Z")
 OPENAI_MODELS_DOC = "https://developers.openai.com/api/docs/models.md"
+CODEX_RELEASE_LINK = re.compile(
+    r"^\s*- \[GPT-[0-9.]+ Sol\]\(/api/docs/models/(gpt-[0-9.]+-sol)(?:\.md)?\)",
+    re.M,
+)
 CODEX_CHATGPT_URL = "https://chatgpt.com/backend-api/"
 CODEX_CHATGPT_MODELS_URL = f"{CODEX_CHATGPT_URL}codex/models"
 CODEX_FIRST_PARTY_ARGS = (
@@ -2204,7 +2208,7 @@ def codex_model_policy_error(task: TaskSpec, config: AppConfig | None) -> str:
 
 
 def published_codex_sol() -> str:
-    """Use the publisher's current featured Sol, independently of CLI cache state."""
+    """Resolve the newest canonical Sol in OpenAI's official release catalog."""
     request = urllib.request.Request(
         OPENAI_MODELS_DOC, headers={"Accept": "text/markdown", "Cache-Control": "no-cache"},
     )
@@ -2215,18 +2219,17 @@ def published_codex_sol() -> str:
             raw = response.read(256 * 1024 + 1)
         if len(raw) > 256 * 1024:
             raise ValueError("OpenAI model release catalog is too large")
+        catalog = raw.decode("utf-8")
         featured = re.search(
-            r"^## (?:Featured|Flagship) models\s*\n(.*?)(?=^## |\Z)", raw.decode("utf-8"), re.M | re.S,
+            r"^## (?:Featured|Flagship) models\s*\n(.*?)(?=^## |\Z)", catalog, re.M | re.S,
         )
-        slugs = re.findall(
-            r"^\s*- \[GPT-[0-9.]+ Sol\]\(/api/docs/models/(gpt-[0-9.]+-sol)\.md\)",
-            featured[1] if featured else "", re.M,
-        )
+        anchor = CODEX_RELEASE_LINK.findall(featured[1]) if featured else []
+        slugs = {slug for slug in CODEX_RELEASE_LINK.findall(catalog) if CODEX_SOL_MODEL.fullmatch(slug)}
     except (OSError, UnicodeError) as exc:
         raise ValueError("OpenAI model release catalog unavailable") from exc
-    if len(slugs) != 1 or not CODEX_SOL_MODEL.fullmatch(slugs[0]):
-        raise ValueError("OpenAI model release catalog did not identify one current general-purpose Sol")
-    return slugs[0]
+    if len(anchor) != 1 or anchor[0] not in slugs:
+        raise ValueError("OpenAI model release catalog did not identify a canonical general-purpose Sol")
+    return max(slugs, key=codex_sol_release)
 
 
 def codex_sol_release(slug: str) -> tuple[int, ...]:

@@ -351,20 +351,22 @@ class CodexModelPolicyTests(unittest.TestCase):
 
 
 class CatalogRouteTests(unittest.TestCase):
-    def test_publisher_uses_only_featured_general_purpose_release(self):
+    def test_publisher_uses_newest_general_purpose_release(self):
         text = b"""## Featured models
 - [GPT-7.12 Sol](/api/docs/models/gpt-7.12-sol.md): Current
 - [GPT-8 Astra](/api/docs/models/gpt-8-astra.md): Astra
 - [GPT-8 Sol Preview](/api/docs/models/gpt-8-sol-preview.md): Preview
 ## All models
 - [GPT-6.1 Sol](/api/docs/models/gpt-6.1-sol.md): Older
+- [GPT-7.9 Sol](/api/docs/models/gpt-7.9-sol.md): Older despite lexical sorting
+- [GPT-7.14 Sol](/api/docs/models/gpt-7.14-sol.md): A newer release before it is featured
 """
         class Response(io.BytesIO):
             def geturl(self):
                 return ringer.OPENAI_MODELS_DOC
 
         with patch.object(ringer.urllib.request, "urlopen", return_value=Response(text)) as get:
-            self.assertEqual("gpt-7.12-sol", ringer.published_codex_sol())
+            self.assertEqual("gpt-7.14-sol", ringer.published_codex_sol())
             self.assertEqual("no-cache", get.call_args.args[0].get_header("Cache-control"))
         with patch.object(ringer.urllib.request, "urlopen", return_value=Response(text.replace(
             b"## Featured models", b"## Unsupported layout",
