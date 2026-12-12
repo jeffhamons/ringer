@@ -360,14 +360,14 @@ class CatalogRouteTests(unittest.TestCase):
             task = make_manifest(root, model="latest-sol", task_type="code-review").tasks[0]
             engine = codex_like()
             published = "gpt-7.2-sol"
-            prior = {"slug": "gpt-6.2-sol", "visibility": "list",
-                     "supported_reasoning_levels": [{"effort": "high"}]}
+            prior = {"model": "gpt-6.2-sol",
+                     "supportedReasoningEfforts": [{"reasoningEffort": "high"}]}
             with patch.object(ringer, "published_codex_sol", return_value=published), patch.object(
                 ringer, "codex_route_json",
-                side_effect=[{"configRequirements": {"requirements": None}}, {"models": [prior]}],
-            ), patch.object(ringer, "codex_route_process", return_value=SimpleNamespace(
-                stderr=b"Logged in using ChatGPT",
-            )), self.assertRaisesRegex(ValueError, "does not advertise current Sol gpt-7.2-sol at high"):
+                return_value={"configRequirements": {"requirements": None}},
+            ), patch.object(ringer, "native_codex_model_list", return_value=[prior]), self.assertRaisesRegex(
+                ValueError, "does not advertise current Sol gpt-7.2-sol at xhigh",
+            ):
                 ringer.resolve_codex_model(task, engine, Path(root))
 
             alternative = {"configRequirements": {"requirements": {"modelProvider": "untrusted"}}}
@@ -384,6 +384,17 @@ class CatalogRouteTests(unittest.TestCase):
                 ringer.resolve_codex_model(old_pin, engine, Path(root))
             native.assert_not_called()
 
+    def test_review_effort_requires_a_routine_classification_for_high(self):
+        task = make_manifest("/tmp", task_type="code-review").tasks[0]
+        self.assertEqual("xhigh", ringer.codex_task_effort(task))
+        self.assertEqual("xhigh", ringer.codex_task_effort(replace(task, review_risk="high")))
+        self.assertEqual("high", ringer.codex_task_effort(replace(task, review_risk="routine")))
+        self.assertEqual("xhigh", ringer.codex_task_effort(replace(
+            task, review_risk="routine", engine_args=("-c", "model_reasoning_effort=xhigh"),
+        )))
+        with self.assertRaisesRegex(ValueError, "requires xhigh"):
+            ringer.codex_task_effort(replace(task, engine_args=("-c", "model_reasoning_effort=high")))
+
 
 @unittest.skipUnless(os.name == "posix", "fixture writes an executable Codex shim")
 class NativeWorkerRouteTests(unittest.IsolatedAsyncioTestCase):
@@ -398,14 +409,33 @@ cwd = Path.cwd()
 args = sys.argv[1:]
 with (cwd / "calls.jsonl").open("a") as out:
     print(json.dumps(args), file=out)
-if args[0] == "app-server":
+if "--print-startup-config" in args:
     print(json.dumps({"configRequirements": {"requirements": None}}))
-elif args[:2] == ["login", "status"]:
-    print("Logged in using ChatGPT", file=sys.stderr)
-elif args[:2] == ["debug", "models"]:
-    assert "--bundled" in args
+elif args[0] == "app-server":
     model = (cwd / "current-model").read_text()
-    print(json.dumps({"models": [{"slug": model, "visibility": "list", "supported_reasoning_levels": [{"effort": "xhigh"}]}]}))
+    no_fresh_catalog = (cwd / "no-fresh-catalog").exists()
+    if not no_fresh_catalog:
+        print(json.dumps({"target": "codex_otel.log_only", "fields": {
+            "event.name": "codex.api_request", "endpoint": "/models", "auth.mode": "Chatgpt",
+            "success": True, "http.response.status_code": 200}}), file=sys.stderr, flush=True)
+    for line in sys.stdin:
+        msg = json.loads(line)
+        results = {
+            "initialize": {},
+            "config/read": {"config": {
+                "model_provider": "openai", "openai_base_url": "",
+                "chatgpt_base_url": "https://chatgpt.com/backend-api/",
+                "model_providers": {"openai": {
+                    "model_catalog_url": "https://chatgpt.com/backend-api/codex/models",
+                }},
+            }},
+            "account/read": {"account": {"type": "chatgpt"}},
+            "model/list": {"data": [{"model": model, "supportedReasoningEfforts": [
+                {"reasoningEffort": "xhigh"},
+            ]}]},
+        }
+        if "id" in msg:
+            print(json.dumps({"id": msg["id"], "result": results[msg["method"]]}), flush=True)
 else:
     model = args[args.index("-m") + 1]
     override = cwd / "fixture-terminal"
@@ -417,11 +447,14 @@ else:
     print(args[-1], file=sys.stderr)
     if behavior == "rerouted":
         print(f"model rerouted: {model} -> gpt-6.1-sol", file=sys.stderr)
+    if behavior == "events-lost":
+        print("warning: in-process app-server event stream lagged; dropped 4 events", file=sys.stderr)
     print("tokens used: 20", file=sys.stderr)
     if behavior == "nonzero":
         sys.exit(7)
     if behavior != "stale-output":
         (cwd / "output.txt").write_text(model)
+    (cwd / "auxiliary.txt").write_text(model)
     if behavior != "no-completion":
         Path(args[args.index("--output-last-message") + 1]).write_text("fresh native verdict")
 ''',
@@ -429,7 +462,9 @@ else:
             )
             shim.chmod(0o700)
             engine = replace(codex_like(), bin=str(shim), model_report_regex=ringer.DEFAULT_CODEX_MODEL_REPORT_REGEX)
-            task = make_manifest(str(root), task_type="code-review", engine_args=[
+            task = make_manifest(str(root), task_type="code-review", expect_files=[
+                "output.txt", "auxiliary.txt",
+            ], engine_args=[
                 "-c", "model_reasoning_effort=xhigh",
             ]).tasks[0]
             runner = object.__new__(ringer.RingerRunner)
@@ -453,7 +488,7 @@ else:
                     self.assertEqual(model, ringer.resolved_task_model(task, engine, runtime.last_worker_command))
             self.assertEqual(2, lookup.call_count)
             calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
-            self.assertEqual(["app-server", "login", "debug", "exec"] * 2, [call[0] for call in calls])
+            self.assertEqual(["app-server", "app-server", "exec"] * 2, [call[0] for call in calls])
             for call in calls:
                 self.assertIn('model_provider="openai"', call)
                 if call[0] == "exec":
@@ -467,13 +502,14 @@ else:
             ):
                 (root / "fixture-terminal").write_text("stale-output", encoding="utf-8")
                 result = await runner._run_worker(runtime, spec, 1)
-                self.assertIn("did not update a declared output", result.error)
+                self.assertIn("did not refresh every declared output", result.completion_error)
                 runtime.task = replace(runtime.task, task_type="")
+                result = await runner._run_worker(runtime, spec, 1)
+                self.assertIn("did not refresh every declared output", result.completion_error)
                 for behavior, message in (
                     ("wrong-effort", "did not report the expected"),
                     ("rerouted", "did not retain the resolved"),
-                    ("nonzero", "exited with status 7"),
-                    ("no-completion", "did not produce a fresh completed turn"),
+                    ("events-lost", "dropped worker events"),
                 ):
                     with self.subTest(behavior=behavior):
                         (root / "fixture-terminal").write_text(behavior, encoding="utf-8")
@@ -481,6 +517,22 @@ else:
                         self.assertIn(message, result.error)
                         stale_report = ringer.VerifyResult(True, 0, False, "previous attempt's report")
                         self.assertEqual("ERROR", ringer.verdict_for(result, stale_report))
+                        self.assertFalse(result.route_verified)
+                for behavior, message in (
+                    ("nonzero", "exited with status 7"),
+                    ("no-completion", "did not produce a fresh completed turn"),
+                ):
+                    with self.subTest(behavior=behavior):
+                        (root / "fixture-terminal").write_text(behavior, encoding="utf-8")
+                        result = await runner._run_worker(runtime, spec, 1)
+                        self.assertIn(message, result.completion_error)
+                        self.assertEqual("FAIL", ringer.verdict_for(result, stale_report))
+
+                (root / "no-fresh-catalog").touch()
+                with patch.object(ringer, "CODEX_ROUTE_TIMEOUT_S", 0.5):
+                    result = await runner._run_worker(runtime, spec, 1)
+                self.assertIn("timed out gathering model evidence", result.error)
+                (root / "no-fresh-catalog").unlink()
 
             def budget_stopped():
                 runner.stop_reason = "test budget"

@@ -283,8 +283,9 @@ There is no default model. Do not pick from memory or from a candidate list.
    errors use an eligible seat from the routing file. For Codex use the native
    OpenAI harness with `model: "latest-sol"`. Ringer checks the current
    general-purpose Sol and requested effort at every attempt. A stale explicit
-   pin or unavailable current route blocks launch. Use `high` for routine
-   reviews and `xhigh` for high-risk reviews. The Claude orchestrator's Opus
+   pin or unavailable current route blocks launch. Set `review_risk: "routine"`
+   for routine reviews at `high`. High-risk and unclassified review tasks
+   require `xhigh`. Keep `xhigh` after escalation. The Claude orchestrator's Opus
    planning and checking fallback retains its own route and merge gate.
 5. Never put a cheap rung on a weak check; the check decides what first-try
    pass means. Review rows from protocol-only checks are not review quality.

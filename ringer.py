@@ -11,6 +11,7 @@ import math
 import mimetypes
 import os
 import re
+import select
 import shlex
 import signal
 import shutil
@@ -56,15 +57,18 @@ CODEX_LATEST_SOL = "latest-sol"
 CODEX_SOL_MODEL = re.compile(r"gpt-[1-9][0-9]*(?:\.[0-9]+)*-sol\Z")
 OPENAI_MODELS_DOC = "https://developers.openai.com/api/docs/models.md"
 CODEX_CHATGPT_URL = "https://chatgpt.com/backend-api/"
+CODEX_CHATGPT_MODELS_URL = f"{CODEX_CHATGPT_URL}codex/models"
 CODEX_FIRST_PARTY_ARGS = (
     "-c", 'model_provider="openai"',
     "-c", 'openai_base_url=""',
     "-c", f'chatgpt_base_url="{CODEX_CHATGPT_URL}"',
+    "-c", f'model_providers.openai.model_catalog_url="{CODEX_CHATGPT_MODELS_URL}"',
 )
 CODEX_ROUTE_TIMEOUT_S = 10
 CODEX_REVIEW_TYPES = {"code-review", "plan-check", "spec-check", "persona-review"}
 CODEX_ROUTE_HEADER_BYTES = 16 * 1024
 CODEX_REROUTE_LINE = re.compile(r"^model rerouted: \S+ -> \S+$")
+CODEX_LOST_EVENTS = b"warning: in-process app-server event stream lagged; dropped "
 DEFAULT_TIMEOUT_S = 900
 # Default budget for running a task's check command. Real build/test suites
 # routinely run 1-5 minutes; a task can raise this via the manifest's
@@ -1900,6 +1904,7 @@ class TaskSpec:
     # engine's {model} placeholder); empty means the engine's model_default.
     model: str = ""
     task_type: str = ""
+    review_risk: str = ""
 
     @classmethod
     def from_obj(cls, obj: dict[str, Any]) -> "TaskSpec":
@@ -1955,6 +1960,9 @@ class TaskSpec:
         task_type = obj.get("task_type", "")
         if not isinstance(task_type, str):
             raise ValueError(f"task {key}: task_type must be a string")
+        review_risk = obj.get("review_risk", "")
+        if review_risk not in ("", "routine", "high"):
+            raise ValueError(f"task {key}: review_risk must be routine or high")
         return cls(
             key=key,
             spec=spec,
@@ -1971,6 +1979,7 @@ class TaskSpec:
             ticket=str(obj.get("ticket", "")).strip(),
             model=model.strip(),
             task_type=task_type.strip(),
+            review_risk=review_risk,
         )
 
 
@@ -2164,7 +2173,17 @@ def is_codex_engine(engine_name: str, engine: EngineConfig | None) -> bool:
 
 
 def is_codex_review(task: TaskSpec) -> bool:
-    return TASK_TYPE_ALIASES.get(task.task_type, task.task_type) in CODEX_REVIEW_TYPES
+    return bool(task.review_risk) or TASK_TYPE_ALIASES.get(task.task_type, task.task_type) in CODEX_REVIEW_TYPES
+
+
+def codex_task_effort(task: TaskSpec) -> str:
+    selected = effective_reasoning_effort_from_command(list(task.engine_args))
+    if not is_codex_review(task):
+        return selected or "high"
+    required = "high" if task.review_risk == "routine" else "xhigh"
+    if selected and selected not in (required, "xhigh"):
+        raise ValueError(f"{task.key}: this Codex review requires {required} reasoning")
+    return selected or required
 
 
 def codex_model_policy_error(task: TaskSpec, config: AppConfig | None) -> str:
@@ -2175,6 +2194,10 @@ def codex_model_policy_error(task: TaskSpec, config: AppConfig | None) -> str:
     model = task.model or (engine.model_default if engine else "") or CODEX_LATEST_SOL
     if model != CODEX_LATEST_SOL and not CODEX_SOL_MODEL.fullmatch(model):
         return f"{task.key}: Codex requires {CODEX_LATEST_SOL} or an exact general-purpose Sol slug."
+    try:
+        codex_task_effort(task)
+    except ValueError as exc:
+        return str(exc)
     return ""
 
 
@@ -2225,13 +2248,95 @@ def codex_route_json(engine: EngineConfig, taskdir: Path, *command: str) -> dict
     return payload
 
 
+def native_codex_model_list(engine: EngineConfig, taskdir: Path) -> list[dict[str, Any]]:
+    """Ask a new native app-server for this account's first-party model list."""
+    deadline = time.monotonic() + CODEX_ROUTE_TIMEOUT_S
+    with subprocess.Popen(
+        [engine.bin, "app-server", "--listen", "stdio://", *CODEX_FIRST_PARTY_ARGS],
+        cwd=taskdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env={**os.environ, "LOG_FORMAT": "json", "RUST_LOG": "codex_otel.log_only=info"},
+    ) as proc:
+        def lines(stream: Any) -> Iterable[bytes]:
+            pending = bytearray()
+            while True:
+                end = pending.find(b"\n")
+                if end >= 0:
+                    yield bytes(pending[:end])
+                    del pending[:end + 1]
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
+                    raise ValueError("native Codex timed out gathering model evidence")
+                chunk = os.read(stream.fileno(), 16384)
+                if not chunk or len(pending) + len(chunk) > 2 * 1024 * 1024:
+                    raise ValueError("native Codex did not finish reporting model evidence")
+                pending.extend(chunk)
+
+        responses = lines(proc.stdout)
+
+        def request(method: str, params: dict[str, Any], request_id: int | None = None) -> Any:
+            message = {"method": method, "params": params}
+            if request_id is not None:
+                message["id"] = request_id
+            proc.stdin.write(json.dumps(message).encode() + b"\n")
+            proc.stdin.flush()
+            if request_id is None:
+                return None
+            for line in responses:
+                response = json.loads(line)
+                if response.get("id") != request_id:
+                    continue
+                if "error" in response or "result" not in response:
+                    raise ValueError(f"native Codex refused {method}")
+                return response["result"]
+            raise ValueError(f"native Codex did not answer {method}")
+
+        try:
+            request("initialize", {"clientInfo": {"name": "ringer", "version": "1"}}, 1)
+            request("initialized", {})
+            config = request("config/read", {"cwd": str(taskdir)}, 2)["config"]
+            provider = (config.get("model_providers") or {}).get("openai", {})
+            if (config.get("model_provider") != "openai" or config.get("openai_base_url") != ""
+                    or config.get("chatgpt_base_url") != CODEX_CHATGPT_URL
+                    or config.get("model_catalog_json") is not None
+                    or provider.get("model_catalog_url") != CODEX_CHATGPT_MODELS_URL):
+                raise ValueError("effective Codex configuration conflicts with the first-party review route")
+            account = request("account/read", {"refreshToken": False}, 3)
+            if (account.get("account") or {}).get("type") != "chatgpt":
+                raise ValueError("Ringer's native Codex route requires a ChatGPT sign-in")
+            # model/list can use a warm cache. Wait for this freshly started
+            # server's own authenticated network refresh before asking for the
+            # rows. Its catalog lock serializes the list with publication.
+            for line in lines(proc.stderr):
+                event = json.loads(line)
+                fields = event.get("fields", {})
+                if (event.get("target") == "codex_otel.log_only"
+                        and fields.get("event.name") == "codex.api_request"
+                        and fields.get("endpoint") == "/models"
+                        and fields.get("auth.mode") == "Chatgpt"
+                        and fields.get("success") is True
+                        and fields.get("http.response.status_code") == 200):
+                    break
+            models = request("model/list", {"modelProvider": "openai", "includeHidden": False}, 4)
+            if models.get("nextCursor") is not None or not isinstance(models["data"], list):
+                raise ValueError("native Codex did not return a complete model list")
+            return models["data"]
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
 def resolve_codex_model(task: TaskSpec, engine: EngineConfig, taskdir: Path) -> tuple[str, str]:
     """Resolve again just before launch, including retries and queued workers."""
     if os.environ.get("OPENAI_BASE_URL"):
         raise ValueError("custom OPENAI_BASE_URL conflicts with Ringer's first-party Codex route")
-    effort = effective_reasoning_effort_from_command(list(task.engine_args)) or "high"
-    if is_codex_review(task) and effort not in ("high", "xhigh"):
-        raise ValueError("Codex reviews require high or xhigh reasoning")
+    if os.environ.get("CODEX_API_KEY") or os.environ.get("CODEX_ACCESS_TOKEN"):
+        raise ValueError("environment auth overrides conflict with Ringer's native ChatGPT route")
+    effort = codex_task_effort(task)
     latest = published_codex_sol()
     declared = task.model or engine.model_default or CODEX_LATEST_SOL
     if declared not in (CODEX_LATEST_SOL, latest):
@@ -2252,18 +2357,12 @@ def resolve_codex_model(task: TaskSpec, engine: EngineConfig, taskdir: Path) -> 
             or not isinstance(managed, dict) or "openai" in managed
             or backend not in (None, CODEX_CHATGPT_URL)):
         raise ValueError("managed Codex configuration conflicts with the first-party review route")
-    login = codex_route_process(engine, taskdir, "login", "status")
-    if login.stderr.strip() != b"Logged in using ChatGPT":
-        raise ValueError("Ringer's native Codex route requires a ChatGPT sign-in")
-    # Bundled rows establish client compatibility only. They deliberately do
-    # not consult a local catalog override or claim this account is entitled.
-    # An unsuccessful provider request cannot produce an accepted review.
-    catalog = codex_route_json(engine, taskdir, "debug", "models", "--bundled")
     try:
-        models = [row for row in catalog["models"] if row["slug"] == latest]
-        supported = (len(models) == 1 and models[0]["visibility"] == "list"
-                     and effort in {level["effort"] for level in models[0]["supported_reasoning_levels"]})
-    except (KeyError, TypeError) as exc:
+        catalog = native_codex_model_list(engine, taskdir)
+        models = [row for row in catalog if row["model"] == latest]
+        supported = (len(models) == 1
+                     and effort in {level["reasoningEffort"] for level in models[0]["supportedReasoningEfforts"]})
+    except (OSError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError("native Codex model list could not be verified") from exc
     if not supported:
         raise ValueError(f"installed Codex does not advertise current Sol {latest} at {effort}")
@@ -2793,6 +2892,7 @@ class WorkerResult:
     terminal_subtype: str | None = None
     terminal_num_turns: int | None = None
     route_verified: bool | None = None
+    completion_error: str | None = None
 
 
 def review_output_stamp(path: Path) -> tuple[int, int, int, int] | None:
@@ -12045,7 +12145,7 @@ class RingerRunner:
             return WorkerResult(returncode=None, timed_out=False, tokens=None,
                                 error="Codex worker command did not bind the resolved current Sol")
         expected_before = {}
-        if is_codex and is_codex_review(task):
+        if is_codex:
             paths = [Verifier._expect_file_path(runtime.taskdir, name) for name in task.expect_files]
             expected_before = {path: review_output_stamp(path) for path in paths}
         with self.lock:
@@ -12126,26 +12226,30 @@ class RingerRunner:
         reported_model = parse_reported_model(output_tail, engine.model_report_regex)
         route_error = None
         route_verified = None
+        completion_error = None
         if is_codex:
             header = ANSI_RE.sub("", capture.head.decode("utf-8", errors="replace")).partition("\nuser\n")[0]
             header_model = parse_reported_model(header, DEFAULT_CODEX_MODEL_REPORT_REGEX)
             reported_model = header_model
             fields = dict(line.split(": ", 1) for line in header.splitlines() if ": " in line)
-            route_verified = (capture.codex_echo_matched and not capture.model_rerouted
-                              and header_model == model and fields.get("provider") == "openai"
-                              and fields.get("reasoning effort") == effort)
-            if capture.model_rerouted or (reported_model and reported_model != model):
+            route_report_matches = (capture.codex_echo_matched and header_model == model
+                                    and fields.get("provider") == "openai"
+                                    and fields.get("reasoning effort") == effort)
+            route_verified = (route_report_matches and completed_message and bool(tokens)
+                              and not capture.model_rerouted and not capture.codex_events_lost)
+            if capture.codex_events_lost:
+                route_error = "native Codex dropped worker events and the exact route could not be verified"
+            elif capture.model_rerouted or (reported_model and reported_model != model):
                 route_error = f"native Codex did not retain the resolved current Sol ({model})"
             elif not timed_out:
                 if proc.returncode != 0:
-                    route_error = f"native Codex exited with status {proc.returncode}"
-                elif not route_verified:
+                    completion_error = f"native Codex exited with status {proc.returncode}"
+                elif not route_report_matches or not tokens:
                     route_error = "native Codex did not report the expected model, provider and effort"
                 elif not completed_message:
-                    route_error = "native Codex did not produce a fresh completed turn"
-                elif expected_before and all(review_output_stamp(path) == stamp
-                                             for path, stamp in expected_before.items()):
-                    route_error = "native Codex review did not update a declared output"
+                    completion_error = "native Codex did not produce a fresh completed turn"
+                elif any(review_output_stamp(path) in (None, stamp) for path, stamp in expected_before.items()):
+                    completion_error = "native Codex did not refresh every declared output"
         engine_down_reason = (
             None
             if timed_out or proc.returncode == 0
@@ -12160,6 +12264,8 @@ class RingerRunner:
         if timed_out:
             append_text(log_path, f"\n[ringer.py] worker timed out after {runtime.task.timeout_s}s\n")
         append_text(log_path, f"[ringer.py] attempt {attempt} exited rc={proc.returncode}\n")
+        if route_error or completion_error:
+            append_text(log_path, f"[ringer.py] {route_error or completion_error}\n")
         if engine_down_reason is not None:
             append_text(
                 log_path,
@@ -12183,6 +12289,7 @@ class RingerRunner:
             terminal_subtype=terminal_subtype,
             terminal_num_turns=terminal_num_turns,
             route_verified=route_verified,
+            completion_error=completion_error,
         )
 
     async def _tee_stream(
@@ -12283,6 +12390,8 @@ class RingerRunner:
         ]
         if worker.error:
             notes_parts.append(f"worker_error={worker.error}")
+        if worker.completion_error:
+            notes_parts.append(f"worker_completion_error={worker.completion_error}")
         if verify.missing_files:
             notes_parts.append(f"missing_expect_files={json.dumps(list(verify.missing_files))}")
         notes_parts.append("raw_check_output_first_2000_chars:")
@@ -12449,9 +12558,10 @@ class RollingBytes:
         self._route_line = b""
         self.codex_echo_matched = False
         self.model_rerouted = False
+        self.codex_events_lost = False
 
     def extend(self, chunk: bytes) -> None:
-        if self._codex_echo is not None and not self.model_rerouted:
+        if self._codex_echo is not None and not (self.model_rerouted or self.codex_events_lost):
             self._capture_codex_route(chunk)
         self.data.extend(chunk)
         overflow = len(self.data) - self.max_bytes
@@ -12490,6 +12600,7 @@ class RollingBytes:
             CODEX_REROUTE_LINE.fullmatch(line.decode("utf-8", errors="replace"))
             for line in lines if line.startswith(b"model rerouted:")
         )
+        self.codex_events_lost = any(line.startswith(CODEX_LOST_EVENTS) for line in lines)
 
     def text(self) -> str:
         return bytes(self.data).decode("utf-8", errors="replace")
@@ -12619,6 +12730,8 @@ def verdict_for(worker: WorkerResult, verify: VerifyResult) -> str:
         return "INFRA"
     if worker.timed_out or verify.check_timed_out:
         return "TIMEOUT"
+    if worker.completion_error:
+        return "FAIL"
     if verify.ok:
         return "PASS"
     return "FAIL"
@@ -13242,7 +13355,7 @@ def preflight_engine_bins(manifest: Manifest, config: AppConfig) -> None:
 
 
 CODEX_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
-ASK_REASONING_EFFORT_CHOICES = ("minimal", "low", "medium", "high")
+ASK_REASONING_EFFORT_CHOICES = ("minimal", "low", "medium", "high", "xhigh")
 
 CODEX_ALLOWED_CONFIG_RE = re.compile(
     r"(model_reasoning_effort=([\"']?)(" + "|".join(CODEX_REASONING_EFFORTS) + r")\2\Z"

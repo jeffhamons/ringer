@@ -105,7 +105,8 @@ args_template = [
 sandbox_args = ["--sandbox", "workspace-write"]
 full_access_args = ["--dangerously-bypass-approvals-and-sandbox"]
 
-# Default authoring effort is high. Set xhigh explicitly for high-risk reviews.
+# Authoring defaults to high. For review tasks, declare review_risk = "routine"
+# in the manifest to use high. High-risk and unclassified reviews require xhigh.
 model_default = "latest-sol"
 
 # First capture group should be the integer token count.

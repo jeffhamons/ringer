@@ -4,6 +4,8 @@
 
 A read-only review swarm splits a large review across multiple scouts. Each worker owns one surface, writes one structured report, and never edits the repo.
 
+For Codex scouts, use `model: "latest-sol"`. Set `review_risk: "routine"` only for routine surfaces. Leave high-risk or uncertain surfaces at the default `xhigh`, including follow-ups after escalation.
+
 Use it when one context window cannot review the whole system well. The orchestrator reads the reports, confirms the findings, and decides what becomes fix work.
 
 ## When to use

@@ -40,6 +40,8 @@ Use `repo-feature` after synthesis when a confirmed finding needs an actual code
 
 Use the manifest `model` field for each task. Do not clone engine blocks or hide model choices in `engine_args`; the run state needs to show which model reviewed which artifact.
 
+If you include Codex, its independent review seat uses `model: "latest-sol"` at `xhigh`. Use other eligible engines for any separate specialist seats the workflow requires.
+
 All reviewers must inspect the same surface. If one reviewer gets a different diff or broader scope, the synthesis becomes harder to trust.
 
 Reviewers never fix. The orchestrator reads the reports, dedupes overlapping findings, confirms each against the code or artifact, and only then opens a fix task.
