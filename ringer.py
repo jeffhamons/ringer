@@ -2341,13 +2341,18 @@ def native_codex_model_list(engine: EngineConfig, taskdir: Path) -> list[dict[st
             # A transport 200 can precede a failed body decode. Require the
             # native list to observe a published catalog at or after that
             # response, and reject a warm snapshot or native decode error.
+            fresh_cache_path = None
             for event, fields in events:
-                if (event.get("target") == "codex_models_manager::cache"
-                        and fields.get("message") == "models cache: loaded cache file"
-                        and Path(fields["cache_path"]).name == "models_cache.json"):
+                if event.get("target") != "codex_models_manager::cache":
+                    continue
+                path = fields.get("cache_path", "")
+                if Path(path).name != "models_cache.json":
+                    continue
+                if fields.get("message") == "models cache: loaded cache file":
                     fetched_at = datetime.fromisoformat(fields["fetched_at"].replace(" UTC", "+00:00"))
-                    if fetched_at >= refreshed_after:
-                        return models["data"]
+                    fresh_cache_path = path if fetched_at >= refreshed_after else None
+                elif fields.get("message") == "models cache: cache hit" and path == fresh_cache_path:
+                    return models["data"]
             raise ValueError("native Codex did not publish a fresh model catalog")
         finally:
             if proc.poll() is None:
@@ -13406,6 +13411,14 @@ CODEX_ALLOWED_CONFIG_RE = re.compile(
     r"(model_reasoning_effort=([\"']?)(" + "|".join(CODEX_REASONING_EFFORTS) + r")\2\Z"
     r"|sandbox_workspace_write\.writable_roots=)"
 )
+CODEX_EXEC_SWITCHES = {
+    "--skip-git-repo-check", "--strict-config", "--ephemeral",
+    "--dangerously-bypass-approvals-and-sandbox",
+}
+CODEX_EXEC_VALUE_OPTIONS = {
+    "-c", "--config", "-m", "--model", "-C", "--cd", "-s", "--sandbox",
+    "--add-dir", "--output-schema",
+}
 
 
 def codex_model_override(item: str) -> bool:
@@ -13456,13 +13469,26 @@ def codex_command_policy_error(task: TaskSpec, engine: EngineConfig) -> str:
             or sum(item.count("{spec}") for item in engine.args_template) != 1):
         return f"{task.key}: Codex template requires exactly one spec placeholder as the final native exec argument."
     worker_args = command[2:-1]
-    alternate_routes = {"--oss", "--local-provider", "--profile", "--remote", "--remote-auth-token-env",
-                        "--cloud", "--env", "--cyber-access-program", "--ignore-rules",
-                        "review", "resume", "fork"}
-    if any(arg.split("=", 1)[0] in alternate_routes or arg.startswith("-p") for arg in worker_args):
-        return f"{task.key}: Codex template may not switch the provider, profile, subcommand or host."
     if "--" in worker_args[:-1]:
         return f"{task.key}: Codex template may only separate the options from the final spec."
+    native_options = iter(worker_args)
+    for arg in native_options:
+        if arg == "--":
+            break
+        if arg in CODEX_EXEC_SWITCHES:
+            if arg == "--dangerously-bypass-approvals-and-sandbox" and not task.full_access:
+                return f"{task.key}: Codex template cannot bypass sandbox approval without full_access."
+            continue
+        option, eq, value = arg.partition("=")
+        if option.startswith(("-c", "-m", "-s", "-C")) and len(option) > 2:
+            option, value = option[:2], arg[2:]
+        elif option in CODEX_EXEC_VALUE_OPTIONS and not eq:
+            value = next(native_options, "")
+        if option not in CODEX_EXEC_VALUE_OPTIONS or not value or value.startswith("--"):
+            return f"{task.key}: Codex template includes an unsupported native exec option: {arg!r}."
+        if option in {"-s", "--sandbox"} and value == "danger-full-access" and not task.full_access:
+            return f"{task.key}: Codex template cannot bypass sandbox approval without full_access."
+
     def sets_cwd(arg: str) -> bool:
         return arg.startswith("-C") or arg.split("=", 1)[0] == "--cd"
 
@@ -13473,9 +13499,6 @@ def codex_command_policy_error(task: TaskSpec, engine: EngineConfig) -> str:
         for i, arg in cwd_options
     ):
         return f"{task.key}: Codex template can only set the directory to {{taskdir}}."
-    evidence_options = {"--json", "--experimental-json", "--color", "--output-last-message", "-o"}
-    if any(arg.split("=", 1)[0] in evidence_options or arg.startswith("-o") for arg in worker_args):
-        return f"{task.key}: Codex template requires Ringer-managed route and completion evidence."
     models = [
         command[i + 1] if i + 1 < len(command) else ""
         for i, item in enumerate(command)

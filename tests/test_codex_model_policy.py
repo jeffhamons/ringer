@@ -191,6 +191,8 @@ class CodexCommandPolicyTests(unittest.TestCase):
             ("review",), ("--",), ("{spec}",), ("review={spec}",),
             ("-C", "/tmp/elsewhere"), ("-C/tmp/elsewhere",), ("--cd=/tmp/elsewhere",),
             ("--json",), ("--experimental-json",), ("--ignore-rules",),
+            ("--worktree",), ("--trust",), ("--ignore-user-config",),
+            ("--dangerously-bypass-approvals-and-sandbox",), ("--sandbox=danger-full-access",),
         )
         for case in options:
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, "Codex template|set Codex reasoning"):
@@ -468,6 +470,9 @@ elif args[0] == "app-server":
                 print(json.dumps({"target": "codex_models_manager::cache", "fields": {
                     "message": "models cache: loaded cache file", "cache_path": "models_cache.json",
                     "fetched_at": "2026-12-12 20:00:00.001 UTC"}}), file=sys.stderr, flush=True)
+                print(json.dumps({"target": "codex_models_manager::cache", "fields": {
+                    "message": "models cache: cache hit", "cache_path": "models_cache.json"}}),
+                    file=sys.stderr, flush=True)
 else:
     model = args[args.index("-m") + 1]
     override = cwd / "fixture-terminal"
