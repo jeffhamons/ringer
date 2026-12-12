@@ -62,8 +62,9 @@ CODEX_FIRST_PARTY_ARGS = (
     "-c", f'chatgpt_base_url="{CODEX_CHATGPT_URL}"',
 )
 CODEX_ROUTE_TIMEOUT_S = 10
-CODEX_REVIEW_TYPES = {"code-review", "plan-check", "spec-check"}
+CODEX_REVIEW_TYPES = {"code-review", "plan-check", "spec-check", "persona-review"}
 CODEX_ROUTE_HEADER_BYTES = 16 * 1024
+CODEX_REROUTE_LINE = re.compile(r"^model rerouted: \S+ -> \S+$")
 DEFAULT_TIMEOUT_S = 900
 # Default budget for running a task's check command. Real build/test suites
 # routinely run 1-5 minutes; a task can raise this via the manifest's
@@ -2203,16 +2204,22 @@ def published_codex_sol() -> str:
     return slugs[0]
 
 
-def codex_route_json(engine: EngineConfig, taskdir: Path, *command: str) -> dict[str, Any]:
+def codex_route_process(engine: EngineConfig, taskdir: Path, *command: str) -> subprocess.CompletedProcess:
     try:
-        result = subprocess.run(
+        return subprocess.run(
             [engine.bin, *command, *CODEX_FIRST_PARTY_ARGS],
             cwd=taskdir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, timeout=CODEX_ROUTE_TIMEOUT_S, check=True,
+            stderr=subprocess.PIPE, timeout=CODEX_ROUTE_TIMEOUT_S, check=True,
         )
-        payload = json.loads(result.stdout)
-    except (OSError, subprocess.SubprocessError, UnicodeError, json.JSONDecodeError) as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         raise ValueError("native Codex route metadata is unavailable") from exc
+
+
+def codex_route_json(engine: EngineConfig, taskdir: Path, *command: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(codex_route_process(engine, taskdir, *command).stdout)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("native Codex route metadata has an unexpected format") from exc
     if not isinstance(payload, dict):
         raise ValueError("native Codex route metadata has an unexpected format")
     return payload
@@ -2245,15 +2252,21 @@ def resolve_codex_model(task: TaskSpec, engine: EngineConfig, taskdir: Path) -> 
             or not isinstance(managed, dict) or "openai" in managed
             or backend not in (None, CODEX_CHATGPT_URL)):
         raise ValueError("managed Codex configuration conflicts with the first-party review route")
-    catalog = codex_route_json(engine, taskdir, "debug", "models")
+    login = codex_route_process(engine, taskdir, "login", "status")
+    if login.stderr.strip() != b"Logged in using ChatGPT":
+        raise ValueError("Ringer's native Codex route requires a ChatGPT sign-in")
+    # Bundled rows establish client compatibility only. They deliberately do
+    # not consult a local catalog override or claim this account is entitled.
+    # An unsuccessful provider request cannot produce an accepted review.
+    catalog = codex_route_json(engine, taskdir, "debug", "models", "--bundled")
     try:
         models = [row for row in catalog["models"] if row["slug"] == latest]
-        available = (len(models) == 1 and models[0]["visibility"] == "list"
+        supported = (len(models) == 1 and models[0]["visibility"] == "list"
                      and effort in {level["effort"] for level in models[0]["supported_reasoning_levels"]})
     except (KeyError, TypeError) as exc:
         raise ValueError("native Codex model list could not be verified") from exc
-    if not available:
-        raise ValueError(f"current Sol {latest} at {effort} is unavailable in the native Codex catalog")
+    if not supported:
+        raise ValueError(f"installed Codex does not advertise current Sol {latest} at {effort}")
     return latest, effort
 
 
@@ -2779,6 +2792,15 @@ class WorkerResult:
     terminal_status: str = "UNKNOWN"
     terminal_subtype: str | None = None
     terminal_num_turns: int | None = None
+    route_verified: bool | None = None
+
+
+def review_output_stamp(path: Path) -> tuple[int, int, int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 @dataclass(frozen=True)
@@ -12022,8 +12044,14 @@ class RingerRunner:
         if is_codex and effective_model_from_command(cmd[:-1], allow_attached=True) != model:
             return WorkerResult(returncode=None, timed_out=False, tokens=None,
                                 error="Codex worker command did not bind the resolved current Sol")
+        expected_before = {}
+        if is_codex and is_codex_review(task):
+            paths = [Verifier._expect_file_path(runtime.taskdir, name) for name in task.expect_files]
+            expected_before = {path: review_output_stamp(path) for path in paths}
         with self.lock:
-            runtime.last_worker_command = list(cmd)
+            if is_codex and self.stop_reason is not None:
+                return WorkerResult(returncode=None, timed_out=False, tokens=None,
+                                    error=f"run stopped before Codex launch: {self.stop_reason}")
         display_cmd = [
             (
                 part.replace(command_spec, "[request packet omitted]")
@@ -12039,13 +12067,21 @@ class RingerRunner:
             f"[ringer.py] engine: {runtime.task.engine}\n"
             f"[ringer.py] command: {redact_secrets(shell_command_for_display(display_cmd))} < /dev/null\n",
         )
-        capture = RollingBytes(max_bytes=1_000_000, head_bytes=CODEX_ROUTE_HEADER_BYTES if is_codex else 0)
-        try:
-            log_fh = log_path.open("ab")
-        except OSError as exc:
-            return WorkerResult(returncode=None, timed_out=False, tokens=None, error=str(exc))
+        capture = RollingBytes(max_bytes=1_000_000, codex_prompt=command_spec if is_codex else None)
+        completed_message = False
         worker_started = time.monotonic()
-        async with AsyncFileCloser(log_fh):
+        async with contextlib.AsyncExitStack() as stack:
+            final_path = None
+            try:
+                log_fh = stack.enter_context(log_path.open("ab"))
+                if is_codex:
+                    completion_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="ringer-codex-"))
+                    final_path = Path(completion_dir) / "last-message"
+                    cmd[2:2] = ["--color", "never", "--output-last-message", str(final_path)]
+            except OSError as exc:
+                return WorkerResult(returncode=None, timed_out=False, tokens=None, error=str(exc))
+            with self.lock:
+                runtime.last_worker_command = list(cmd)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -12062,10 +12098,13 @@ class RingerRunner:
                 return WorkerResult(returncode=None, timed_out=False, tokens=None, error=str(exc))
             with self.lock:
                 runtime.worker_pid = proc.pid
+                stopped = is_codex and self.stop_reason is not None
             self.active_processes[proc.pid] = proc
             reader = asyncio.create_task(self._tee_stream(proc, log_fh, capture))
             timed_out = False
             try:
+                if stopped:
+                    await stop_worker_process_tree(proc, grace_s=5)
                 await asyncio.wait_for(proc.wait(), timeout=runtime.task.timeout_s)
             except asyncio.TimeoutError:
                 timed_out = True
@@ -12077,6 +12116,8 @@ class RingerRunner:
                 with contextlib.suppress(asyncio.CancelledError):
                     await reader
             self.active_processes.pop(proc.pid, None)
+            if final_path is not None:
+                completed_message = Verifier._is_nonempty_file(final_path)
         output_tail = capture.text()
         terminal_status, terminal_subtype, terminal_num_turns = parse_worker_terminal_state(
             output_tail, engine, cmd
@@ -12084,20 +12125,27 @@ class RingerRunner:
         tokens = parse_worker_tokens(output_tail, engine)
         reported_model = parse_reported_model(output_tail, engine.model_report_regex)
         route_error = None
+        route_verified = None
         if is_codex:
             header = ANSI_RE.sub("", capture.head.decode("utf-8", errors="replace")).partition("\nuser\n")[0]
             header_model = parse_reported_model(header, DEFAULT_CODEX_MODEL_REPORT_REGEX)
-            reported_model = header_model or reported_model
+            reported_model = header_model
+            fields = dict(line.split(": ", 1) for line in header.splitlines() if ": " in line)
+            route_verified = (capture.codex_echo_matched and not capture.model_rerouted
+                              and header_model == model and fields.get("provider") == "openai"
+                              and fields.get("reasoning effort") == effort)
             if capture.model_rerouted or (reported_model and reported_model != model):
                 route_error = f"native Codex did not retain the resolved current Sol ({model})"
-            elif is_codex_review(task) and not timed_out:
+            elif not timed_out:
                 if proc.returncode != 0:
-                    route_error = f"native Codex review exited with status {proc.returncode}"
-                else:
-                    fields = dict(line.split(": ", 1) for line in header.splitlines() if ": " in line)
-                    if (header_model != model or fields.get("provider") != "openai"
-                            or fields.get("reasoning effort") != effort):
-                        route_error = "native Codex review did not report the expected model, provider and effort"
+                    route_error = f"native Codex exited with status {proc.returncode}"
+                elif not route_verified:
+                    route_error = "native Codex did not report the expected model, provider and effort"
+                elif not completed_message:
+                    route_error = "native Codex did not produce a fresh completed turn"
+                elif expected_before and all(review_output_stamp(path) == stamp
+                                             for path, stamp in expected_before.items()):
+                    route_error = "native Codex review did not update a declared output"
         engine_down_reason = (
             None
             if timed_out or proc.returncode == 0
@@ -12134,6 +12182,7 @@ class RingerRunner:
             terminal_status=terminal_status,
             terminal_subtype=terminal_subtype,
             terminal_num_turns=terminal_num_turns,
+            route_verified=route_verified,
         )
 
     async def _tee_stream(
@@ -12206,6 +12255,12 @@ class RingerRunner:
             engine,
             duration_s=duration_ms / 1000.0,
         )
+        invalidation_reason = (
+            "native Codex route could not be verified"
+            if worker.route_verified is False
+            else "zero-token early exit on a token-reporting engine (infrastructure, not model evidence)"
+            if zero_token_excluded else None
+        )
         reported_model = model_log_text(worker.reported_model) or None
         mismatch = bool(reported_model and resolved_model and reported_model != resolved_model)
         stamped_model = reported_model or resolved_model
@@ -12232,16 +12287,17 @@ class RingerRunner:
             notes_parts.append(f"missing_expect_files={json.dumps(list(verify.missing_files))}")
         notes_parts.append("raw_check_output_first_2000_chars:")
         notes_parts.append(verify.raw_output_excerpt)
-        with contextlib.suppress(Exception):
-            self._write_steering_observation(
-                runtime,
-                resolved_model=stamped_model,
-                retrying=retrying,
-                worker=worker,
-                verify=verify,
-                verdict=verdict,
-                duration_ms=duration_ms,
-            )
+        if worker.route_verified is not False:
+            with contextlib.suppress(Exception):
+                self._write_steering_observation(
+                    runtime,
+                    resolved_model=stamped_model,
+                    retrying=retrying,
+                    worker=worker,
+                    verify=verify,
+                    verdict=verdict,
+                    duration_ms=duration_ms,
+                )
         self.logger.log_attempt(
             {
                 "run_id": self.run_id,
@@ -12286,12 +12342,9 @@ class RingerRunner:
                 **(
                     {
                         "evidence_excluded": True,
-                        "invalidation_reason": (
-                            "zero-token early exit on a token-reporting engine "
-                            "(infrastructure, not model evidence)"
-                        ),
+                        "invalidation_reason": invalidation_reason,
                     }
-                    if zero_token_excluded
+                    if invalidation_reason
                     else {}
                 ),
             }
@@ -12387,24 +12440,56 @@ class RingerRunner:
 
 
 class RollingBytes:
-    def __init__(self, max_bytes: int, head_bytes: int = 0) -> None:
+    def __init__(self, max_bytes: int, codex_prompt: str | None = None) -> None:
         self.max_bytes = max_bytes
         self.data = bytearray()
-        self.head_bytes = head_bytes
         self.head = bytearray()
+        self._codex_echo = codex_prompt.encode() + b"\n" if codex_prompt is not None else None
+        self._echo_offset: int | None = None
+        self._route_line = b""
+        self.codex_echo_matched = False
         self.model_rerouted = False
 
     def extend(self, chunk: bytes) -> None:
-        if self.head_bytes:
-            self.head.extend(chunk[:max(0, self.head_bytes - len(self.head))])
-            # Keep the previous chunk's suffix so a split native marker is detected.
-            if not self.model_rerouted:
-                fragment = bytes(self.data[-256:]) + chunk
-                self.model_rerouted = "model rerouted:" in ANSI_RE.sub("", fragment.decode("utf-8", errors="replace"))
+        if self._codex_echo is not None and not self.model_rerouted:
+            self._capture_codex_route(chunk)
         self.data.extend(chunk)
         overflow = len(self.data) - self.max_bytes
         if overflow > 0:
             del self.data[:overflow]
+
+    def _capture_codex_route(self, chunk: bytes) -> None:
+        if self._echo_offset is None:
+            marker = b"\nuser\n"
+            old_length = len(self.head)
+            self.head.extend(chunk[:CODEX_ROUTE_HEADER_BYTES - old_length])
+            offset = self.head.find(marker)
+            if offset == -1:
+                return
+            end = offset + len(marker)
+            del self.head[end:]
+            self._echo_offset = 0
+            chunk = chunk[end - old_length:]
+        if not self.codex_echo_matched:
+            echo = self._codex_echo
+            offset = self._echo_offset
+            size = min(len(chunk), len(echo) - offset)
+            if chunk[:size] != echo[offset:offset + size]:
+                # A changed startup format is not positive route evidence.
+                self._codex_echo = None
+                return
+            self._echo_offset += size
+            self.codex_echo_matched = self._echo_offset == len(echo)
+            chunk = chunk[size:]
+        lines = (self._route_line + chunk).split(b"\n")
+        self._route_line = lines.pop()
+        if len(self._route_line) > 256:
+            # Never mistake the suffix of an overlong line for a native event.
+            self._route_line = b" "
+        self.model_rerouted = any(
+            CODEX_REROUTE_LINE.fullmatch(line.decode("utf-8", errors="replace"))
+            for line in lines if line.startswith(b"model rerouted:")
+        )
 
     def text(self) -> str:
         return bytes(self.data).decode("utf-8", errors="replace")
@@ -13209,8 +13294,9 @@ def codex_command_policy_error(task: TaskSpec, engine: EngineConfig) -> str:
         engine_args=task.engine_args,
         model=declared,
     )
-    if len(command) < 3 or command[1] != "exec" or engine.args_template[-1:] != ("{spec}",):
-        return f"{task.key}: Codex routing requires a native exec template with the spec last."
+    if (len(command) < 3 or command[1] != "exec" or engine.args_template[-1:] != ("{spec}",)
+            or sum(item.count("{spec}") for item in engine.args_template) != 1):
+        return f"{task.key}: Codex template requires exactly one spec placeholder as the final native exec argument."
     worker_args = command[2:-1]
     alternate_routes = {"--oss", "--local-provider", "--profile", "--remote", "--remote-auth-token-env",
                         "--cloud", "--env", "--cyber-access-program", "review", "resume", "fork"}
@@ -13218,8 +13304,9 @@ def codex_command_policy_error(task: TaskSpec, engine: EngineConfig) -> str:
         return f"{task.key}: Codex template may not switch the provider, profile, subcommand or host."
     if "--" in worker_args[:-1]:
         return f"{task.key}: Codex template may only separate the options from the final spec."
-    if is_codex_review(task) and "--json" in worker_args:
-        return f"{task.key}: native Codex review needs the text startup route evidence."
+    evidence_options = {"--json", "--color", "--output-last-message", "-o"}
+    if any(arg.split("=", 1)[0] in evidence_options or arg.startswith("-o") for arg in worker_args):
+        return f"{task.key}: native Codex workers require Ringer-managed route and completion evidence."
     models = [
         command[i + 1] if i + 1 < len(command) else ""
         for i, item in enumerate(command)

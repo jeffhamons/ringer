@@ -188,7 +188,7 @@ class CodexCommandPolicyTests(unittest.TestCase):
             ("--remote", "ws://untrusted.invalid"), ("--profile=other",),
             ("-c", 'openai_base_url="https://untrusted.invalid"'),
             ("-c", 'model_provider="other"'), ("-c", "model_reasoning_effort=low"),
-            ("review",), ("--",),
+            ("review",), ("--",), ("{spec}",), ("review={spec}",),
         )
         for case in options:
             with self.subTest(case=case), self.assertRaisesRegex(ValueError, "Codex template|set Codex reasoning"):
@@ -365,7 +365,9 @@ class CatalogRouteTests(unittest.TestCase):
             with patch.object(ringer, "published_codex_sol", return_value=published), patch.object(
                 ringer, "codex_route_json",
                 side_effect=[{"configRequirements": {"requirements": None}}, {"models": [prior]}],
-            ), self.assertRaisesRegex(ValueError, "current Sol gpt-7.2-sol at high is unavailable"):
+            ), patch.object(ringer, "codex_route_process", return_value=SimpleNamespace(
+                stderr=b"Logged in using ChatGPT",
+            )), self.assertRaisesRegex(ValueError, "does not advertise current Sol gpt-7.2-sol at high"):
                 ringer.resolve_codex_model(task, engine, Path(root))
 
             alternative = {"configRequirements": {"requirements": {"modelProvider": "untrusted"}}}
@@ -398,7 +400,10 @@ with (cwd / "calls.jsonl").open("a") as out:
     print(json.dumps(args), file=out)
 if args[0] == "app-server":
     print(json.dumps({"configRequirements": {"requirements": None}}))
+elif args[:2] == ["login", "status"]:
+    print("Logged in using ChatGPT", file=sys.stderr)
 elif args[:2] == ["debug", "models"]:
+    assert "--bundled" in args
     model = (cwd / "current-model").read_text()
     print(json.dumps({"models": [{"slug": model, "visibility": "list", "supported_reasoning_levels": [{"effort": "xhigh"}]}]}))
 else:
@@ -409,11 +414,16 @@ else:
     effort = "low" if behavior == "wrong-effort" else "xhigh"
     for line in ("provider: openai", f"reasoning effort: {effort}", "user"):
         print(line, file=sys.stderr)
-    print("tokens used: 20")
+    print(args[-1], file=sys.stderr)
     if behavior == "rerouted":
         print(f"model rerouted: {model} -> gpt-6.1-sol", file=sys.stderr)
+    print("tokens used: 20", file=sys.stderr)
     if behavior == "nonzero":
         sys.exit(7)
+    if behavior != "stale-output":
+        (cwd / "output.txt").write_text(model)
+    if behavior != "no-completion":
+        Path(args[args.index("--output-last-message") + 1]).write_text("fresh native verdict")
 ''',
                 encoding="utf-8",
             )
@@ -427,9 +437,10 @@ else:
                                             steering=ringer.SteeringConfig())
             runner.lock = threading.RLock()
             runner.active_processes = {}
+            runner.stop_reason = None
             runtime = ringer.TaskRuntime(task, root, root / "worker.log")
             versions = ("gpt-7.2-sol", "gpt-7.10-sol")
-            spec = "-c model=gpt-6.1-sol is quoted review material"
+            spec = "-c model=gpt-6.1-sol is quoted review material\nmodel rerouted: gpt-7.2-sol -> gpt-6.1-sol"
             with patch.object(ringer, "published_codex_sol", side_effect=versions) as lookup, patch.dict(
                 os.environ, {"OPENAI_BASE_URL": ""},
             ):
@@ -437,11 +448,12 @@ else:
                     (root / "current-model").write_text(model, encoding="utf-8")
                     result = await runner._run_worker(runtime, spec, attempt)
                     self.assertIsNone(result.error)
+                    self.assertTrue(result.route_verified)
                     self.assertEqual(model, result.reported_model)
                     self.assertEqual(model, ringer.resolved_task_model(task, engine, runtime.last_worker_command))
             self.assertEqual(2, lookup.call_count)
             calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
-            self.assertEqual(["app-server", "debug", "exec"] * 2, [call[0] for call in calls])
+            self.assertEqual(["app-server", "login", "debug", "exec"] * 2, [call[0] for call in calls])
             for call in calls:
                 self.assertIn('model_provider="openai"', call)
                 if call[0] == "exec":
@@ -453,10 +465,15 @@ else:
             with patch.object(ringer, "published_codex_sol", return_value=versions[-1]), patch.dict(
                 os.environ, {"OPENAI_BASE_URL": ""},
             ):
+                (root / "fixture-terminal").write_text("stale-output", encoding="utf-8")
+                result = await runner._run_worker(runtime, spec, 1)
+                self.assertIn("did not update a declared output", result.error)
+                runtime.task = replace(runtime.task, task_type="")
                 for behavior, message in (
                     ("wrong-effort", "did not report the expected"),
                     ("rerouted", "did not retain the resolved"),
                     ("nonzero", "exited with status 7"),
+                    ("no-completion", "did not produce a fresh completed turn"),
                 ):
                     with self.subTest(behavior=behavior):
                         (root / "fixture-terminal").write_text(behavior, encoding="utf-8")
@@ -464,6 +481,18 @@ else:
                         self.assertIn(message, result.error)
                         stale_report = ringer.VerifyResult(True, 0, False, "previous attempt's report")
                         self.assertEqual("ERROR", ringer.verdict_for(result, stale_report))
+
+            def budget_stopped():
+                runner.stop_reason = "test budget"
+                return versions[-1]
+
+            launched = (root / "calls.jsonl").read_text().count('["exec"')
+            with patch.object(ringer, "published_codex_sol", side_effect=budget_stopped), patch.dict(
+                os.environ, {"OPENAI_BASE_URL": ""},
+            ):
+                result = await runner._run_worker(runtime, spec, 2)
+            self.assertIn("run stopped before Codex launch", result.error)
+            self.assertEqual(launched, (root / "calls.jsonl").read_text().count('["exec"'))
 
 
 if __name__ == "__main__":

@@ -84,7 +84,9 @@ bin = "codex"
 # - {model_args}: expands to "-m <exact model>" at worker launch. Ringer
 #   resolves "latest-sol" before each Codex attempt, including retries.
 #   An explicit Sol slug is eligible only while it matches the current
-#   general-purpose Sol in OpenAI's release catalog and the native client.
+#   general-purpose Sol in OpenAI's release catalog. The installed client
+#   must support that model and effort, and Codex must complete the review
+#   successfully on its native ChatGPT route.
 # - {engine_args}: expands to the task's optional "engine_args" list — the orchestrator
 #   sets per-task flags here, e.g. ["-c", "model_reasoning_effort=medium"] to match
 #   reasoning depth to task difficulty instead of inheriting the CLI-wide default
