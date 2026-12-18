@@ -1,0 +1,20 @@
+{
+  "run_name": "grounded-research-{{TOPIC}}",
+  "workdir": "{{WORKDIR}}",
+  "max_parallel": 4,
+  "tasks": [
+    {
+      "key": "{{ANALYSIS_KEY}}",
+      "task_type": "research",
+      "engine": "{{ENGINE — codex or opencode; analysis workers need no web access}}",
+      "model": "{{MODEL — e.g. openrouter/<model-id> for opencode; omit this field for codex}}",
+      "timeout_s": 600,
+      "spec": "You are an analyst working from a pre-gathered, source-cited research corpus. Boundary: work only inside your current task directory and write only ./report.md. Do not modify the corpus or any shared file. Your source material is the corpus at {{CORPUS_PATH}}, a markdown file of vetted findings where every fact carries its source URL. Do NOT web-search and do NOT invent sources: every factual claim must be supported by the corpus, and you may cite only URLs copied exactly from the corpus. YOUR ANALYSIS TASK: {{ANALYSIS_INSTRUCTIONS}}. OUTPUT CONTRACT for ./report.md: clear section headers, and for every claim the exact corpus URL that backs it. If the corpus lacks evidence for part of the task, say so under '## Gaps' rather than filling the gap from prior knowledge. Hard rules: no URL that is not in the corpus, no uncited claims, mark assumptions.",
+      "check": "python3 '{{CHECK_SCRIPT_PATH — absolute path to templates/grounded-research/checks/grounded-analysis.py}}' --report report.md --corpus '{{CORPUS_PATH}}' --min-urls {{MIN_CORPUS_URLS}}",
+      "expect_files": [
+        "report.md"
+      ],
+      "verified": "report.md analyses the assigned slice and every URL it cites appears in the corpus, with at least the minimum number of corpus citations"
+    }
+  ]
+}

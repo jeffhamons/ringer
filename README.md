@@ -311,6 +311,14 @@ opencode auth login   # select OpenRouter, paste the key
 
 Route with per-task `"engine": "opencode"`, pick the model with per-task `"model": "openrouter/<any-model>"`, and set reasoning effort via `engine_args`: `["--variant", "low|high|max"]`. A sensible split: mechanical or tightly-specced tasks on the cheap lane, gnarly ones on your frontier engine — the executed check catches shortfalls either way, and `swarm_runs` rows tell you whether the cheap lane's pass rate holds.
 
+To find free or cheap models, `scripts/free_models.py` builds on `./ringer.py catalog` (same fetch, same definition of free; no key, no tokens, nothing written to disk) and prints each free model, plus with `--max-price` the cheapest paid ones, as a pasteable `"model": "openrouter/<id>"` with context length, price per 1M input/output tokens and tool support. Add `--tools-only` or `--json` as needed.
+
+```bash
+python3 scripts/free_models.py --max-price 0.5 --tools-only
+```
+
+**Privacy:** free OpenRouter models often log or train on prompts. Use them only for public or synthetic tasks, never for specs that hold customer, deal or private project data.
+
 ### The plan lane: Grok Build CLI
 
 If you already pay for SuperGrok or X Premium Plus, Grok Build is a second flat-rate worker lane — no per-token bill:

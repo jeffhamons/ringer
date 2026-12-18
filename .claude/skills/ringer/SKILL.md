@@ -333,6 +333,13 @@ what the `model` field is for, and a bakeoff is only real when the MANIFEST
 names each competitor (2026-07-06 lesson: an engine block with a hard-coded
 model ran one model under three competitors' names).
 
+To find free or cheap OpenRouter slugs, run `python3 scripts/free_models.py`
+(add `--max-price 0.5` for paid models at or under $0.50/M, `--tools-only`,
+`--json`); each row prints as a pasteable `"model": "openrouter/<id>"`.
+Privacy: free OpenRouter models often log or train on prompts, so use them
+only for public or synthetic tasks, never for specs that hold customer, deal
+or private project data.
+
 Engines are config blocks (`[engines.<name>]` in config.toml), selectable
 per task via the manifest `engine` field. Defaults are deliberate:
 

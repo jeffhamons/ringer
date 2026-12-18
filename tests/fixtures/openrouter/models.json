@@ -1,0 +1,112 @@
+{
+  "data": [
+    {
+      "id": "vendor/zero-priced",
+      "context_length": 131072,
+      "pricing": {
+        "prompt": "0",
+        "completion": "0"
+      },
+      "supported_parameters": [
+        "max_tokens",
+        "tools",
+        "tool_choice"
+      ]
+    },
+    {
+      "id": "vendor/suffix-free:free",
+      "context_length": 32768,
+      "pricing": {
+        "prompt": "0.0000001",
+        "completion": "0.0000002"
+      },
+      "supported_parameters": [
+        "max_tokens"
+      ]
+    },
+    {
+      "id": "vendor/var-free:free",
+      "context_length": 16384,
+      "pricing": {
+        "prompt": "-1",
+        "completion": "-1"
+      },
+      "supported_parameters": [
+        "tools"
+      ]
+    },
+    {
+      "id": "vendor/at-bound",
+      "context_length": 8192,
+      "pricing": {
+        "prompt": "0.00000114",
+        "completion": "0.00000114"
+      },
+      "supported_parameters": []
+    },
+    {
+      "id": "vendor/cheap-paid",
+      "context_length": 262144,
+      "pricing": {
+        "prompt": "0.00000012",
+        "completion": "0.0000003",
+        "input_cache_read": "0.00000001"
+      },
+      "supported_parameters": [
+        "tools",
+        "reasoning"
+      ]
+    },
+    {
+      "id": "vendor/cheaper-paid",
+      "context_length": 65536,
+      "pricing": {
+        "prompt": "0.00000005",
+        "completion": "0.0000001"
+      },
+      "supported_parameters": []
+    },
+    {
+      "id": "vendor/pricey",
+      "context_length": 1000000,
+      "pricing": {
+        "prompt": "0.000005",
+        "completion": "0.000025"
+      },
+      "supported_parameters": [
+        "tools"
+      ]
+    },
+    {
+      "id": "openrouter/auto",
+      "context_length": 2000000,
+      "pricing": {
+        "prompt": "-1",
+        "completion": "-1"
+      },
+      "supported_parameters": [
+        "tools"
+      ]
+    },
+    {
+      "id": "vendor/no-pricing",
+      "context_length": 8192
+    },
+    {
+      "id": "vendor/bad-price",
+      "context_length": "not-a-number",
+      "pricing": {
+        "prompt": "abc",
+        "completion": "0"
+      }
+    },
+    {
+      "context_length": 4096,
+      "pricing": {
+        "prompt": "0",
+        "completion": "0"
+      }
+    },
+    "not-an-object"
+  ]
+}
