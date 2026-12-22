@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -86,7 +87,7 @@ class WorktreeExpiryTests(unittest.TestCase):
             self.run_seq += 1
             run_id = f"job-2026T{self.run_seq:04d}"
             (self.state_dir / "runs" / f"{run_id}.json").write_text(
-                json.dumps({"run_id": run_id, "tasks": [{"key": path.name, "taskdir": str(path), "status": "fail"}]})
+                json.dumps({"run_id": run_id, "repo": str(self.repo), "tasks": [{"key": path.name, "taskdir": str(path), "status": "fail"}]})
             )
         return path
 
@@ -488,6 +489,97 @@ class WorktreeExpiryTests(unittest.TestCase):
         self.assertEqual({r["path"]: r for r in results}[str(wt)]["action"], "keep")
         self.assertTrue(wt.exists())
 
+    def planted_script(self) -> tuple[Path, Path]:
+        ran, script = self.base / "ran", self.base / "planted.sh"
+        script.write_text(f"#!/bin/sh\ntouch '{ran}'\n")
+        script.chmod(0o755)
+        return script, ran
+
+    def test_a_git_dir_the_worker_redirected_runs_nothing(self) -> None:
+        script, ran = self.planted_script()
+        for name in ("evil", "evil "):  # git keeps the trailing space
+            with self.subTest(name=name):
+                wt = self.add_worktree(self.base / "wts" / f"job-redirect-{len(name)}")
+                admin = (wt / ".git").read_text().removeprefix("gitdir: ").strip()
+                shutil.copytree(self.repo / ".git", wt / name)
+                git("config", "--file", str(wt / name / "config"), "core.fsmonitor", str(script), cwd=self.base)
+                if name.endswith(" "):
+                    (wt / "evil").symlink_to(admin)
+                (wt / ".git").write_text(f"gitdir: {name}\n")
+                age_tree(wt, 10 * DAY)
+                results, _ = self.expire()
+                self.assertEqual(results[str(wt)]["action"], "keep")
+                self.assertIn(".git does not point", results[str(wt)]["reason"])
+                self.assertFalse(ran.exists())
+
+    def test_a_hook_inside_the_tree_does_not_run(self) -> None:
+        script, ran = self.planted_script()
+        git("config", "core.hooksPath", ".githooks", cwd=self.repo)
+        wt = self.add_worktree(self.base / "wts" / "job-hook")
+        (wt / ".githooks").mkdir()
+        for hook in ("post-index-change", "reference-transaction"):
+            shutil.copy2(script, wt / ".githooks" / hook)
+        age_tree(wt, 10 * DAY)
+        results, _ = self.expire()
+        self.assertEqual(results[str(wt)]["action"], "expired")
+        self.assertFalse(ran.exists())
+
+    def test_a_repo_whose_config_runs_a_custom_command_is_kept(self) -> None:
+        wt = self.add_worktree(self.base / "wts" / "job-filter")
+        age_tree(wt, 10 * DAY)
+        for name, command in (
+            ("filter.strip.clean", "./run.sh"),
+            ("filter.lfs.clean", "./run.sh"),
+            ("filter.lfs.clean", "git-lfs clean -- %f | ./run.sh"),
+            ("lfs.extension.x.clean", "./run.sh"),
+            ("hook.fmt.command", "./run.sh"),
+        ):
+            with self.subTest(name=name, command=command):
+                git("config", name, command, cwd=self.repo)
+                results, _ = self.expire()
+                self.assertEqual(results[str(wt)]["action"], "keep")
+                self.assertIn(name, results[str(wt)]["reason"])
+                git("config", "--unset", name, cwd=self.repo)
+        git("config", "filter.lfs.clean", "git-lfs clean -- %f", cwd=self.repo)
+        results, _ = self.expire(dry_run=True)
+        self.assertEqual(results[str(wt)]["action"], "would-expire")
+
+    def test_a_signature_check_runs_nothing(self) -> None:
+        script, ran = self.planted_script()
+        wt = self.add_worktree(self.base / "wts" / "job-signed")
+        raw = git("cat-file", "commit", "HEAD", cwd=wt).replace("\n\n", "\ngpgsig -----BEGIN PGP SIGNATURE-----\n made-up\n\n", 1)
+        (self.base / "commit").write_text(raw)
+        git("reset", "-q", "--hard", git("hash-object", "-t", "commit", "-w", str(self.base / "commit"), cwd=wt).strip(), cwd=wt)
+        shutil.copy2(script, wt / "gpg.sh")
+        git("config", "log.showSignature", "true", cwd=self.repo)
+        git("config", "gpg.program", "./gpg.sh", cwd=self.repo)
+        age_tree(wt, 10 * DAY)
+        results, _ = self.expire()
+        self.assertEqual(results[str(wt)]["action"], "expired")
+        self.assertFalse(ran.exists())
+
+    def test_a_program_inside_the_tree_is_not_found_through_path(self) -> None:
+        script, ran = self.planted_script()
+        wt = self.add_worktree(self.base / "wts" / "job-path")
+        (wt / "bin").mkdir()
+        for tool in ("git", "tar"):
+            shutil.copy2(script, wt / "bin" / tool)
+        shutil.copy2(script, wt / "git")
+        age_tree(wt, 10 * DAY)
+        with mock.patch.dict(os.environ, {"PATH": f"./bin{os.pathsep}{os.pathsep}{os.environ['PATH']}"}):
+            results, _ = self.expire()
+        self.assertEqual(results[str(wt)]["action"], "expired")
+        self.assertFalse(ran.exists())
+
+    def test_only_gh_gets_the_callers_environment(self) -> None:
+        os.environ["ACME_PROVIDER_KEY"] = "fake"
+        with mock.patch.object(ringer.subprocess, "run") as run:
+            ringer._expiry_sh(["git", "status"])
+            ringer._expiry_sh(["gh", "pr", "list"])
+        plain, gh = (call.kwargs["env"] for call in run.call_args_list)
+        self.assertFalse("ACME_PROVIDER_KEY" in plain)
+        self.assertTrue("ACME_PROVIDER_KEY" in gh)
+
     def test_fails_closed_when_tar_fails(self) -> None:
         wt = self.add_worktree(self.base / "wts" / "job-k")
         self.make_dirty(wt)
@@ -532,7 +624,7 @@ class WorktreeExpiryTests(unittest.TestCase):
         real = ringer._expiry_sh
 
         def touching(args, **kwargs):
-            if args[:2] == ["git", "-C"] and "diff-index" in args:
+            if args[0] == "git" and "diff-index" in args:
                 (wt / "late.txt").write_text("written mid-archive\n")
             return real(args, **kwargs)
 

@@ -290,7 +290,7 @@ Per-task `"engine": "mymodel"` routes work to it — the invariants (stdin close
 
 Unless a model ships its own first-class harness (Codex does), OpenCode is the harness that runs it — one engine block covers every OpenRouter-served model. `config.sample.toml` includes a ready-to-uncomment engine whose `{model}` placeholder is filled per task from the manifest's `"model"` field, with `model_default` as the fallback. The shipped default is OpenRouter's `z-ai/glm-5.2` — roughly $0.74/M input and $2.33/M output (2026-07), about 20-30x cheaper output than frontier coding models; a complete write-code-and-pass-the-check task lands around a penny.
 
-OpenCode ships no OS sandbox, so the engine's `bin` points at an absolute path to `engines/opencode-sandboxed.sh` (ringer does not resolve engine bins relative to the repo): a macOS Seatbelt wrapper that leaves network and reads open but confines writes to the task dir, a per-run scratch dir (wired as the agent's `TMPDIR`/`XDG_CACHE_HOME`), and OpenCode's own state/config dirs. Its `--dangerously-skip-permissions` flag only silences OpenCode's interactive prompts; Seatbelt is the actual containment. Task paths reach the profile as `sandbox-exec -D` parameters rather than string interpolation, so a task dir with quotes or parens can't inject sandbox rules. `--no-sandbox` is wired as the engine's `full_access_args`, so ringer's `allow_full_access` gate still governs escapes. Non-macOS installs need their own sandbox (or full-access mode).
+OpenCode ships no OS sandbox, so the engine's `bin` points at an absolute path to `engines/opencode-sandboxed.sh` (ringer does not resolve engine bins relative to the repo): a macOS Seatbelt wrapper that leaves network and reads open (except the engine's `deny_read` paths and the login keychain) but confines writes to the task dir, a per-run scratch dir (wired as the agent's `TMPDIR`/`XDG_CACHE_HOME`), and OpenCode's own state/config dirs. Its `--dangerously-skip-permissions` flag only silences OpenCode's interactive prompts; Seatbelt is the actual containment. Task paths reach the profile as `sandbox-exec -D` parameters rather than string interpolation, so a task dir with quotes or parens can't inject sandbox rules. `--no-sandbox` is wired as the engine's `full_access_args`, so ringer's `allow_full_access` gate still governs escapes. Non-macOS installs need their own sandbox (or full-access mode).
 
 Setting it up takes about five minutes:
 
@@ -491,12 +491,26 @@ Ringer can optionally load per-model steering profiles, prepend applicable worke
 
 ## Hard-won invariants
 
-Four rules are baked into every worker invocation. They all cost us real debugging hours; you get them for free:
+Five rules are baked into every worker invocation. They all cost us real debugging hours; you get them for free:
 
 1. **stdin is always closed** (`< /dev/null`) — headless CLI agents hang forever waiting on a TTY that isn't there.
 2. **Sandbox mode is always explicit** — default sandboxes silently resolve to read-only in temp directories and block every artifact write.
 3. **Verification executes the artifact** — an agent's own "done" is not evidence. Exit codes are.
 4. **Raw output only** — logs and eval rows carry verbatim worker output, never a summary. Anything that needs judgment reads the raw data.
+5. **Workers start from an empty environment** — they get `HOME`, `PATH`, locale and the like, plus the exact names in their engine's `env_allow` (normally that provider's key). Checks run worker-written code, so they get the same set without `env_allow`. If a worker used to rely on a variable you export, add its name to `env_allow`. zsh reads its startup files from `engines/zsh/`, not your home folder, so a worker's login shell does not load your exports back; aliases and tool setup from your own files are not there either.
+
+### What a worker can still reach
+
+An environment is not the only place keys live. An engine's `deny_read` lists files and directories that `engines/opencode-sandboxed.sh` keeps its workers from reading; that wrapper also blocks the login keychain, where git and gh usually keep your sign-in. List every file that holds a key, shell startup files included: bash and sh always read theirs from your home folder. What this does not cover:
+
+- **Codex and Grok** bring their own sandboxes and do not enforce `deny_read`. For Grok, put the paths in a `deny` list under a custom profile in `~/.grok/sandbox.toml` and name that profile in `sandbox_args`.
+- **Checks** run outside any sandbox, and so does a full-access worker. A check that runs a script a worker wrote lets that script read your files.
+- **Provider sign-ins.** The wrapper gives each run a copy of OpenCode's `auth.json`, so a worker can read the keys of every provider signed in there.
+- **Other processes.** On macOS a program can ask the kernel for the environment of your other processes, Ringer's own included. No Seatbelt rule we tried blocks that, so a hostile model that knows the trick can still get what you export. The safest key is one that is not exported at all.
+- **A denied file in a folder the worker can write** can be reached by renaming its parent folder.
+- **OpenCode's config folders** (`~/.config/opencode`, and `~/.opencode` apart from its `bin`) are writable for workers, and your own OpenCode loads them later.
+- **Worktree expiry** runs git outside any sandbox. It keeps a tree when the repo's config names a filter or hook command of its own, but a setting it does not know about that names a program inside the tree could run a worker's copy.
+- **Network access** is open.
 
 ## Contributors
 

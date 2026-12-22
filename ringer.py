@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import glob
 import hashlib
 import json
 import math
@@ -43,7 +44,7 @@ from html import escape as html_escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, BinaryIO, Iterable
 
 
 TOOL_NAME = "ringer"
@@ -783,10 +784,51 @@ class EngineConfig:
     # Optional structured token parser; "claude-json" reads Claude Code's
     # single-line `--output-format json` result object instead of token_regex.
     token_format: str | None = None
+    # Exact names of the extra environment variables this engine's workers get,
+    # normally just its provider's key. See worker_env().
+    env_allow: tuple[str, ...] = ()
+    # Files and directories its workers must not read. Only for a bin that
+    # enforces RINGER_DENY_READ, as engines/opencode-sandboxed.sh does.
+    deny_read: tuple[str, ...] = ()
 
     @property
     def process_name(self) -> str:
         return Path(self.bin).name or self.name
+
+
+# Workers run models we do not control, on code we have not read, so they start
+# from an empty environment plus these names and their engine's env_allow. An
+# allow-list, not a deny-list: a credential added next month is held back without
+# anyone remembering to list it.
+WORKER_ENV_ALLOW = (
+    "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "TERM", "TZ",
+    "LANG", "LC_ALL", "LC_CTYPE", "XDG_CONFIG_HOME", "CODEX_HOME",
+)
+# zsh reads its startup files from here instead of $HOME, so a worker's login
+# shell does not load back the keys those files export. bash and sh have no such
+# setting: list their startup files in deny_read.
+WORKER_ZDOTDIR = Path(__file__).resolve().parent / "engines" / "zsh"
+
+
+def worker_env(engine: EngineConfig | None = None) -> dict[str, str]:
+    """The environment for a worker, or (without an engine) for anything else
+    that touches files a worker wrote, such as a check. Every worker launch must
+    go through here."""
+    names = WORKER_ENV_ALLOW + (engine.env_allow if engine else ())
+    env = {name: os.environ[name] for name in names if name in os.environ}
+    env["ZDOTDIR"] = str(WORKER_ZDOTDIR)
+    env["RINGER_WORKER_PATH"] = env.get("PATH", "")
+    # Expanded at each launch, so a new backup copy matching a pattern counts.
+    # Seatbelt matches real paths. The entry itself is always listed: it may not
+    # exist yet, or its name may only look like a pattern.
+    denied = {
+        os.path.realpath(match)
+        for path in map(os.path.expanduser, engine.deny_read if engine else ())
+        for match in (path, *glob.glob(path, recursive=True, include_hidden=True))
+    }
+    if denied:
+        env["RINGER_DENY_READ"] = "\n".join(sorted(denied))
+    return env
 
 
 @dataclass(frozen=True)
@@ -1854,8 +1896,28 @@ def load_engines(raw: Any) -> dict[str, EngineConfig]:
 
         price_in = _price("price_in_per_mtok")
         price_out = _price("price_out_per_mtok")
+        env_allow = as_string_tuple(
+            section.get("env_allow", list(base.env_allow) if base else []),
+            key=f"engines.{clean_name}.env_allow",
+        )
+        for variable in env_allow:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable):
+                raise ValueError(
+                    f"engines.{clean_name}.env_allow takes exact variable names, got {variable!r}"
+                )
+        deny_read = as_string_tuple(
+            section.get("deny_read", list(base.deny_read) if base else []),
+            key=f"engines.{clean_name}.deny_read",
+        )
+        for path in deny_read:
+            if not os.path.isabs(os.path.expanduser(path)) or "\n" in path:
+                raise ValueError(
+                    f"engines.{clean_name}.deny_read takes absolute or ~ paths, got {path!r}"
+                )
         engines[clean_name] = EngineConfig(
             name=clean_name,
+            env_allow=env_allow,
+            deny_read=deny_read,
             bin=bin_path,
             token_scale=token_scale,
             price_in_per_mtok=price_in,
@@ -2242,6 +2304,7 @@ def codex_route_process(engine: EngineConfig, taskdir: Path, *command: str) -> s
             [engine.bin, *command, *CODEX_FIRST_PARTY_ARGS],
             cwd=taskdir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, timeout=CODEX_ROUTE_TIMEOUT_S, check=True,
+            env=worker_env(engine),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ValueError("native Codex route metadata is unavailable") from exc
@@ -2264,7 +2327,7 @@ def native_codex_model_list(engine: EngineConfig, taskdir: Path) -> list[dict[st
         [engine.bin, "app-server", "--listen", "stdio://", *CODEX_FIRST_PARTY_ARGS],
         cwd=taskdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         env={
-            **os.environ,
+            **worker_env(engine),
             "LOG_FORMAT": "json",
             "RUST_LOG": "codex_otel.log_only=info,codex_models_manager=info",
         },
@@ -3030,9 +3093,11 @@ class StateWriter:
         max_parallel: int = 1,
         artifact: ArtifactConfig | None = None,
         path: Path | None = None,
+        repo: Path | None = None,
     ) -> None:
         self.run_id = run_id
         self.run_name = run_name
+        self.repo = repo
         self.identity = identity
         self.engines = engines
         self.started_at = started_at
@@ -3184,6 +3249,7 @@ class StateWriter:
             return {
                 "run_id": self.run_id,
                 "run_name": self.run_name,
+                "repo": str(self.repo) if self.repo else None,
                 "identity": self.identity,
                 "state": "finished" if self.finished else "live",
                 "pid": self.pid,
@@ -4124,18 +4190,18 @@ def _expiry_sh(
     timeout: float = 600,
     env: dict[str, str] | None = None,
 ) -> tuple[int, bytes, bytes]:
+    if args[0] == "git":
+        # Either setting can name a script inside a tree a worker wrote.
+        args = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args[1:]]
+    # Only gh needs the caller's sign-in. The rest works on trees workers wrote.
+    child = (
+        {k: v for k, v in os.environ.items() if k not in _EXPIRY_SCRUB_ENV} if args[0] == "gh" else worker_env()
+    )
+    # A relative entry would find programs inside the tree.
+    child["PATH"] = os.pathsep.join(p for p in child.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(p))
+    child.update(env or {})
     try:
-        result = subprocess.run(
-            args,
-            cwd=cwd,
-            input=input,
-            capture_output=True,
-            timeout=timeout,
-            env={
-                **{k: v for k, v in os.environ.items() if k not in _EXPIRY_SCRUB_ENV},
-                **(env or {}),
-            },
-        )
+        result = subprocess.run(args, cwd=cwd, input=input, capture_output=True, timeout=timeout, env=child)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, b"", str(exc).encode()
     return result.returncode, result.stdout, result.stderr
@@ -4203,7 +4269,7 @@ def _git_common_dir(path: Path) -> Path | None:
 
 
 def _run_record_taskdirs(state_dir: Path) -> dict[str, dict[str, Any]]:
-    """realpath(taskdir) -> {run_id, run_ids, task} from every run record Ringer kept.
+    """realpath(taskdir) -> {run_id, run_ids, task, run_repo} from every run record Ringer kept.
 
     run_id prefers a record whose task had no setup_error: a re-run that failed
     with "taskdir already exists" did not create the tree.
@@ -4222,10 +4288,13 @@ def _run_record_taskdirs(state_dir: Path) -> dict[str, dict[str, Any]]:
             taskdir = task.get("taskdir") if isinstance(task, dict) else None
             if not (isinstance(taskdir, str) and taskdir):
                 continue
-            entry = found.setdefault(os.path.realpath(taskdir), {"run_id": None, "run_ids": [], "task": ""})
+            entry = found.setdefault(
+                os.path.realpath(taskdir), {"run_id": None, "run_ids": [], "task": "", "run_repo": None}
+            )
             entry["run_ids"].append(run_id)
             if entry["run_id"] is None and not task.get("setup_error"):
                 entry["run_id"] = run_id
+                entry["run_repo"] = data["repo"] if isinstance(data.get("repo"), str) else None
                 entry["task"] = str(task.get("key") or "")
     for entry in found.values():
         if entry["run_id"] is None:
@@ -4235,6 +4304,18 @@ def _run_record_taskdirs(state_dir: Path) -> dict[str, dict[str, Any]]:
 
 def _is_within(path: str, ancestor: str) -> bool:
     return path == ancestor or path.startswith(ancestor.rstrip("/") + "/")
+
+
+def _links_out(taskdir: Path, source: Path) -> bool:
+    """A path in the task dir that leads out of it. Ringer reads outside the
+    worker's sandbox, so copying one could hand over a file it was denied.
+
+    Only the folder's parent is resolved: resolving the folder itself would
+    follow a link the worker put in its place.
+    """
+    root = os.path.abspath(taskdir)
+    real_root = os.path.join(os.path.realpath(os.path.dirname(root)), os.path.basename(root))
+    return _is_within(os.path.abspath(source), root) and not _is_within(os.path.realpath(source), real_root)
 
 
 def _expiry_slug(path: Path) -> str:
@@ -4396,12 +4477,14 @@ def _expiry_candidates(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Registered linked worktrees in scope, plus every registered worktree path (for nesting)."""
     recorded = _run_record_taskdirs(state_dir)
+    # The repo comes from the run record, never from the tree: a worker can point
+    # its tree's .git at a repo of its own, whose config names programs for git
+    # to run. Trees from records without a repo are found through config.repos.
     repos: dict[str, Path] = {}
-    for taskdir in recorded:
-        if os.path.isfile(os.path.join(taskdir, ".git")):
-            common = _git_common_dir(Path(taskdir))
-            if common is not None:
-                repos.setdefault(str(common), Path(taskdir))
+    for run_repo in {e["run_repo"] for path, e in recorded.items() if e["run_repo"] and os.path.isdir(path)}:
+        common = _git_common_dir(Path(run_repo))
+        if common is not None:
+            repos.setdefault(str(common), Path(run_repo))
     adopt_repos: set[str] = set()
     for repo in config.repos:
         common = _git_common_dir(repo)
@@ -4439,7 +4522,7 @@ def _expiry_candidates(
                     "path": raw_path,
                     "real": real,
                     "repo": main,
-                    "common_dir": common,
+                    "git_dir": _worktree_git_dir(Path(raw_path), common),
                     "branch": branch.removeprefix("refs/heads/") if isinstance(branch, str) else None,
                     "head": entry.get("HEAD") if isinstance(entry.get("HEAD"), str) else None,
                     "locked": "locked" in entry,
@@ -4451,10 +4534,28 @@ def _expiry_candidates(
     return candidates, registered
 
 
-def _ignored_files(tree: Path) -> tuple[list[bytes] | None, list[str]]:
+def _worktree_git_dir(tree: Path, common_dir: str) -> Path | None:
+    """The tree's admin dir, looked up in the repo. Never ask the tree: a worker wrote it."""
+    for admin in sorted(Path(common_dir, "worktrees").glob("*")):
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            dot_git = admin / (admin / "gitdir").read_text(encoding="utf-8").removesuffix("\n")
+            if os.path.realpath(dot_git.parent) == os.path.realpath(tree):
+                return admin
+    return None
+
+
+def _tree_git(
+    tree: Path, git_dir: Path, *args: str, env: dict[str, str] | None = None, input: bytes | None = None
+) -> tuple[int, bytes, bytes]:
+    """git on a tree a worker wrote, told which repo it belongs to so its .git is never read."""
+    where = {"GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(tree)}
+    return _expiry_sh(["git", *args], cwd=tree, env={**where, **(env or {})}, input=input)
+
+
+def _ignored_files(tree: Path, git_dir: Path) -> tuple[list[bytes] | None, list[str]]:
     """(non-cache ignored files to archive, ignored files too big to archive); None on error."""
-    rc, out, _ = _expiry_sh(
-        ["git", "-C", str(tree), "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]
+    rc, out, _ = _tree_git(
+        tree, git_dir, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"
     )
     if rc != 0:
         return None, []
@@ -4483,13 +4584,26 @@ def _ignored_files(tree: Path) -> tuple[list[bytes] | None, list[str]]:
     return kept, big
 
 
-def _worktree_hazard(tree: Path) -> str | None:
+def _worktree_hazard(tree: Path, git_dir: Path | None) -> str | None:
     """Why this tree holds state the archive cannot capture, or None."""
-    rc, out, _ = _expiry_sh(["git", "-C", str(tree), "rev-parse", "--absolute-git-dir"])
-    if rc != 0:
-        return "cannot inspect git dir"
-    git_dir = Path(out.decode("utf-8", errors="surrogateescape").strip())
-    rc, _, _ = _expiry_sh(["git", "-C", str(tree), "rev-parse", "--verify", "-q", "HEAD"])
+    if git_dir is None:
+        return "cannot find its git dir in the repo"
+    dot_git = tree / ".git"
+    pointer = dot_git.read_text(encoding="utf-8", errors="surrogateescape") if dot_git.is_file() else ""
+    pointer = pointer.removeprefix("gitdir: ").removesuffix("\n")
+    if os.path.realpath(tree / pointer) != os.path.realpath(git_dir):  # `worktree remove` would refuse it
+        return ".git does not point at its git dir in the repo"
+    # These commands can be a script in the tree, so a worker's version of it.
+    rc, out, _ = _tree_git(
+        tree, git_dir, "config", "-z", "--get-regexp", r"^(filter\..*\.(clean|process)|hook\..*\.command|lfs\.extension\..*\.clean)$"
+    )
+    if rc not in (0, 1):  # 1: none set
+        return "cannot read git config"
+    for item in (x for x in out.decode(errors="replace").split("\0") if x):
+        name, _, command = item.partition("\n")
+        if command not in ("git-lfs clean -- %f", "git-lfs filter-process", "git-lfs filter-process --skip"):
+            return f"repo config runs a custom command ({name})"
+    rc, _, _ = _tree_git(tree, git_dir, "rev-parse", "--verify", "-q", "HEAD")
     if rc != 0:
         return "unborn or invalid HEAD"
     for name in _EXPIRY_IN_PROGRESS:
@@ -4497,10 +4611,10 @@ def _worktree_hazard(tree: Path) -> str | None:
             return f"git operation in progress ({name})"
     if (git_dir / "modules").exists():
         return "has submodules"
-    rc, out, _ = _expiry_sh(["git", "-C", str(tree), "ls-files", "-u"])
+    rc, out, _ = _tree_git(tree, git_dir, "ls-files", "-u")
     if rc != 0 or out.strip():
         return "unmerged index entries (conflict)"
-    rc, out, _ = _expiry_sh(["git", "-C", str(tree), "ls-files", "-s", "-z"])
+    rc, out, _ = _tree_git(tree, git_dir, "ls-files", "-s", "-z")
     if rc != 0:
         return "cannot list index"
     for record in (r for r in out.split(b"\0") if r):
@@ -4509,7 +4623,7 @@ def _worktree_hazard(tree: Path) -> str | None:
             sub = os.path.join(os.fsencode(tree), rel)
             if os.path.isdir(sub) and os.listdir(sub):
                 return "has a populated submodule"
-    rc, out, _ = _expiry_sh(["git", "-C", str(tree), "ls-files", "-v", "-z"])
+    rc, out, _ = _tree_git(tree, git_dir, "ls-files", "-v", "-z")
     if rc != 0:
         return "cannot list index flags"
     for record in (r for r in out.split(b"\0") if r):
@@ -4518,7 +4632,7 @@ def _worktree_hazard(tree: Path) -> str | None:
         # status are blind to edits in these files, so a patch would miss them.
         if (tag.islower() or tag == b"S") and os.path.lexists(os.path.join(os.fsencode(tree), rel)):
             return "has skip-worktree/assume-unchanged files"
-    kept, big = _ignored_files(tree)
+    kept, big = _ignored_files(tree, git_dir)
     if kept is None:
         return "cannot list ignored files"
     if big:
@@ -4546,6 +4660,7 @@ def _archive_worktree(
     Every ref it creates is recorded in `created_refs` so a failed attempt can be undone.
     """
     tree = Path(cand["path"])
+    git_dir = cand["git_dir"]
     repo = str(cand["repo"])
     problems: list[str] = []
 
@@ -4555,7 +4670,7 @@ def _archive_worktree(
         return ok
 
     def git(*args: str, env: dict[str, str] | None = None, input: bytes | None = None) -> tuple[int, bytes, bytes]:
-        return _expiry_sh(["git", "-C", str(tree), *args], env=env, input=input)
+        return _tree_git(tree, git_dir, *args, env=env, input=input)
 
     git("update-index", "-q", "--refresh")  # stat-dirty entries would show as header-only diffs
     rc, status, _ = git("status", "--porcelain", "-uall")
@@ -4571,8 +4686,7 @@ def _archive_worktree(
     # Prove both patches rebuild what is on disk / in the index, using
     # throwaway index files (only the --refresh above touches the real index,
     # and only its stat data).
-    rc, out, _ = git("rev-parse", "--path-format=absolute", "--git-path", "index")
-    real_index = Path(out.decode("utf-8", errors="surrogateescape").strip()) if rc == 0 else None
+    real_index = git_dir / "index"
     with tempfile.TemporaryDirectory(prefix="ringer-expiry-") as scratch:
 
         def tree_from_patch(patch: Path, name: str) -> bytes | None:
@@ -4585,8 +4699,6 @@ def _archive_worktree(
             return out.strip() if rc == 0 else None
 
         def tree_from_index(name: str, *, add_worktree: bool) -> bytes | None:
-            if real_index is None:
-                return None
             copy = os.path.join(scratch, name)
             if real_index.exists():
                 shutil.copy2(real_index, copy)
@@ -4620,7 +4732,7 @@ def _archive_worktree(
     need(rc == 0, "list untracked")
     untracked = [x for x in out.split(b"\0") if x]
     tar("untracked.tar.gz", untracked)
-    ignored, big = _ignored_files(tree)
+    ignored, big = _ignored_files(tree, git_dir)
     need(ignored is not None and not big, "ignored files unarchivable")
     tar("ignored.tar.gz", ignored or [])
 
@@ -4628,7 +4740,7 @@ def _archive_worktree(
     # plus every reflog entry and per-worktree ref with commits on no branch.
     rc, out, _ = git("rev-parse", "HEAD")
     head = out.decode().strip() if need(rc == 0, "rev-parse HEAD") else ""
-    rc, out, _ = git("reflog", "--format=%H", "HEAD")
+    rc, out, _ = git("rev-list", "-g", "HEAD")  # not `reflog`: log.showSignature runs gpg.program
     need(rc == 0, "reflog")
     reflog = out.decode().split()
     rc, out, _ = git("for-each-ref", "--format=%(objectname)", "refs/worktree/", "refs/bisect/", "refs/rewritten/")
@@ -4831,7 +4943,7 @@ def _expire_worktrees_locked(
                 names = {cand["branch"]} if cand.get("branch") else set()
                 if cand.get("branch"):
                     rc, out, _ = _expiry_sh(
-                        ["git", "-C", path, "rev-parse", "--abbrev-ref", f"{cand['branch']}@{{upstream}}"], timeout=60
+                        ["git", "-C", repo_key, "rev-parse", "--abbrev-ref", f"{cand['branch']}@{{upstream}}"], timeout=60
                     )
                     if rc == 0 and b"/" in out:
                         names.add(out.decode().strip().split("/", 1)[1])
@@ -4839,7 +4951,7 @@ def _expire_worktrees_locked(
                 if hit or (cand.get("head") and cand["head"] in pr_oids):
                     result["reason"] = f"open PR on {hit or 'HEAD ' + str(cand['head'])[:12]}"
                     continue
-            hazard = _worktree_hazard(Path(path))
+            hazard = _worktree_hazard(Path(path), cand["git_dir"])
             if hazard:
                 result["reason"] = hazard
                 continue
@@ -6642,6 +6754,13 @@ def render_task_links(
 
     task_key = str(task.get("key", "task"))
 
+    def readable(source: Path | None) -> bool:
+        return (
+            source is not None
+            and source.exists()
+            and not (taskdir_path is not None and _links_out(taskdir_path, source))
+        )
+
     report_paths = task.get("report_paths") or {}
     if not isinstance(report_paths, dict):
         report_paths = {}
@@ -6650,7 +6769,7 @@ def render_task_links(
         report_file = Path(str(report_value)) if report_value else None
         if report_file is None and taskdir_path is not None:
             report_file = taskdir_path / report_name
-        if report_file is not None and report_file.exists():
+        if readable(report_file):
             if renderer:
                 renderer.link_for_source(report_file, state=state, task_key=task_key, force=force_wrappers)
                 href = portable(renderer.wrapper_path(run_id=str(state.get("run_id") or "run"), task_key=task_key, source_name=report_file.name)) if not is_html_artifact(report_file) else portable(report_file)
@@ -6663,7 +6782,7 @@ def render_task_links(
     worker_log = Path(str(log_path)) if log_path else None
     if worker_log is None and taskdir_path is not None:
         worker_log = taskdir_path / "worker.log"
-    if worker_log is not None and worker_log.exists():
+    if readable(worker_log):
         if renderer:
             renderer.link_for_source(worker_log, state=state, task_key=task_key, force=force_wrappers)
             href = portable(renderer.wrapper_path(run_id=str(state.get("run_id") or "run"), task_key=task_key, source_name=worker_log.name))
@@ -11424,6 +11543,7 @@ class Verifier:
         proc = await asyncio.create_subprocess_shell(
             command,
             cwd=str(cwd),
+            env=worker_env(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -11507,6 +11627,7 @@ class RingerRunner:
             self.lock,
             max_parallel=manifest.max_parallel,
             artifact=config.artifact,
+            repo=manifest.repo if manifest.worktrees else None,
         )
         self.dashboard = (
             Dashboard(
@@ -11811,7 +11932,7 @@ class RingerRunner:
                     runtime.final_verdict = "INFRA"
                     runtime.ended_at_monotonic = time.monotonic()
                 with contextlib.suppress(Exception):
-                    append_text(
+                    append_worker_log(
                         runtime.log_path,
                         f"[ringer.py] engine '{runtime.task.engine}' already "
                         "hit a spawn failure this run — not spawning this "
@@ -11891,7 +12012,7 @@ class RingerRunner:
                     with self.lock:
                         self.infra_failed_engines.add(runtime.task.engine)
                     with contextlib.suppress(Exception):
-                        append_text(
+                        append_worker_log(
                             runtime.log_path,
                             "[ringer.py] engine spawn failure "
                             f"(rc={worker.returncode}, no tokens): the worker "
@@ -11964,6 +12085,9 @@ class RingerRunner:
                 continue
             if not source.is_file():
                 continue
+            if _links_out(runtime.taskdir, source):
+                notes.append(f"{source.name} was not copied because it links outside the task folder.")
+                continue
             if stat.st_size > DELIVERABLE_MAX_BYTES:
                 notes.append(
                     f"{source.name} was not copied because it is larger than 20 MB "
@@ -11976,7 +12100,7 @@ class RingerRunner:
                 shutil.copy2(source, target)
                 copied_size = target.stat().st_size
             except OSError as exc:
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] deliverable copy failed for {source.name}: {exc}\n",
                 )
@@ -12028,7 +12152,7 @@ class RingerRunner:
             stdout, _ = await proc.communicate()
             if proc.returncode != 0:
                 message = stdout.decode("utf-8", errors="replace")
-                append_text(runtime.log_path, f"[ringer.py] git worktree add failed:\n{message}\n")
+                append_worker_log(runtime.log_path, f"[ringer.py] git worktree add failed:\n{message}\n")
                 return False, message.strip() or "git worktree add failed"
             return True, None
         taskdir.mkdir(parents=True, exist_ok=True)
@@ -12053,21 +12177,21 @@ class RingerRunner:
         stdout, _ = await proc.communicate()
         if proc.returncode != 0:
             message = stdout.decode("utf-8", errors="replace")
-            append_text(runtime.log_path, f"[ringer.py] git worktree remove failed:\n{message}\n")
+            append_worker_log(runtime.log_path, f"[ringer.py] git worktree remove failed:\n{message}\n")
 
     def _snapshot_worktree_reports(self, runtime: TaskRuntime) -> None:
         copied: dict[str, Path] = {}
         report_dir = (runtime.log_path.parent / f"{runtime.log_path.stem}.reports").resolve()
         for report_name in TASK_REPORT_FILENAMES:
             source = runtime.taskdir / report_name
-            if not source.exists():
+            if not source.exists() or _links_out(runtime.taskdir, source):
                 continue
             target = report_dir / report_name
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
             except OSError as exc:
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] report snapshot failed for {report_name}: {exc}\n",
                 )
@@ -12087,7 +12211,7 @@ class RingerRunner:
         # The worker log is where every other surface (HUD activity,
         # log_tail, post-mortems) looks first — leave the reason there too.
         with contextlib.suppress(Exception):
-            append_text(
+            append_worker_log(
                 runtime.log_path,
                 f"[ringer.py] task setup failed before any worker could "
                 f"spawn: {error}\n",
@@ -12192,7 +12316,7 @@ class RingerRunner:
             with self.lock:
                 runtime.steering = steering_state
             with contextlib.suppress(Exception):
-                append_text(log_path, steering_line)
+                append_worker_log(log_path, steering_line)
         if is_codex and effective_model_from_command(cmd[:-1], allow_attached=True) != model:
             return WorkerResult(returncode=None, timed_out=False, tokens=None,
                                 error="Codex worker command did not bind the resolved current Sol")
@@ -12212,7 +12336,7 @@ class RingerRunner:
             )
             for part in cmd
         ]
-        append_text(
+        append_worker_log(
             log_path,
             "\n"
             f"[ringer.py] attempt {attempt} started {datetime.now(timezone.utc).isoformat()}\n"
@@ -12225,7 +12349,7 @@ class RingerRunner:
         async with contextlib.AsyncExitStack() as stack:
             final_path = None
             try:
-                log_fh = stack.enter_context(log_path.open("ab"))
+                log_fh = stack.enter_context(open_worker_log(log_path))
                 if is_codex:
                     completion_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="ringer-codex-"))
                     final_path = Path(completion_dir) / "last-message"
@@ -12238,6 +12362,7 @@ class RingerRunner:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     cwd=str(runtime.taskdir),
+                    env=worker_env(engine),
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
@@ -12314,12 +12439,12 @@ class RingerRunner:
             )
         )
         if timed_out:
-            append_text(log_path, f"\n[ringer.py] worker timed out after {runtime.task.timeout_s}s\n")
-        append_text(log_path, f"[ringer.py] attempt {attempt} exited rc={proc.returncode}\n")
+            append_worker_log(log_path, f"\n[ringer.py] worker timed out after {runtime.task.timeout_s}s\n")
+        append_worker_log(log_path, f"[ringer.py] attempt {attempt} exited rc={proc.returncode}\n")
         if route_error or completion_error:
-            append_text(log_path, f"[ringer.py] {route_error or completion_error}\n")
+            append_worker_log(log_path, f"[ringer.py] {route_error or completion_error}\n")
         if engine_down_reason is not None:
-            append_text(
+            append_worker_log(
                 log_path,
                 f"[ringer.py] engine-down detected ({engine_down_reason}); marking "
                 + (
@@ -12392,7 +12517,7 @@ class RingerRunner:
             # The task record (run JSON) still carries the full attempt state;
             # only the per-model scoreboard is protected here.
             with contextlib.suppress(Exception):
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     "[ringer.py] no model evidence for this attempt "
                     f"(rc={worker.returncode}, tokens={worker.tokens}, "
@@ -12427,7 +12552,7 @@ class RingerRunner:
         expected_model = resolved_model if mismatch else None
         if mismatch:
             with contextlib.suppress(Exception):
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] identity: harness reported {reported_model} "
                     f"but manifest/config expected {resolved_model}\n",
@@ -12566,7 +12691,7 @@ class RingerRunner:
             append_text(path, json.dumps(row, sort_keys=True) + "\n")
         except Exception as exc:
             with contextlib.suppress(Exception):
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] steering: observation write failed {exc}\n",
                 )
@@ -13589,7 +13714,7 @@ def read_dashboard_html() -> str:
 
 
 def tail_lines(path: Path, line_count: int) -> list[str]:
-    if line_count <= 0 or not path.exists():
+    if line_count <= 0 or path.is_symlink() or not path.exists():  # a worker can swap its log for a link
         return []
     try:
         with path.open("rb") as fh:
@@ -13604,7 +13729,7 @@ def tail_lines(path: Path, line_count: int) -> list[str]:
 
 
 def tail_file_text(path: Path, max_bytes: int) -> str:
-    if max_bytes <= 0 or not path.exists():
+    if max_bytes <= 0 or path.is_symlink() or not path.exists():
         return ""
     try:
         with path.open("rb") as fh:
@@ -13618,7 +13743,7 @@ def tail_file_text(path: Path, max_bytes: int) -> str:
 
 
 def tail_text(path: Path, max_bytes: int = 6000, line_count: int = 40) -> str:
-    if not path.exists():
+    if path.is_symlink() or not path.exists():  # a worker can swap its log for a link
         return ""
     try:
         with path.open("rb") as fh:
@@ -13919,6 +14044,19 @@ async def run_baseline(manifest: Manifest, *, config: AppConfig) -> int:
         "against something no model can satisfy — fix the check before spawning."
     )
     return 0
+
+
+def open_worker_log(path: Path) -> BinaryIO:
+    """Append to a log a worker may have swapped for a link to some other file."""
+    if path.is_symlink():
+        path.unlink()
+    return open(path, "ab", opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NOFOLLOW", 0), 0o666))
+
+
+def append_worker_log(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open_worker_log(path) as fh:
+        fh.write(text.encode("utf-8"))
 
 
 def append_text(path: Path, text: str) -> None:
