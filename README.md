@@ -508,7 +508,7 @@ An environment is not the only place keys live. An engine's `deny_read` lists fi
 - **Provider sign-ins.** The wrapper gives each run a copy of OpenCode's `auth.json`, so a worker can read the keys of every provider signed in there.
 - **Other processes.** On macOS a program can ask the kernel for the environment of your other processes, Ringer's own included. No Seatbelt rule we tried blocks that, so a hostile model that knows the trick can still get what you export. The safest key is one that is not exported at all.
 - **A denied file in a folder the worker can write** can be reached by renaming its parent folder.
-- **OpenCode's config folder** is writable for workers, and your own OpenCode loads it later.
+- **OpenCode's config folders** (`~/.config/opencode`, and `~/.opencode` apart from its `bin`) are writable for workers, and your own OpenCode loads them later.
 - **Worktree expiry** runs git outside any sandbox. It keeps a tree when the repo's config names a filter or hook command of its own, but a setting it does not know about that names a program inside the tree could run a worker's copy.
 - **Network access** is open.
 
