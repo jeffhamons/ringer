@@ -787,6 +787,9 @@ class EngineConfig:
     # Exact names of the extra environment variables this engine's workers get,
     # normally just its provider's key. See worker_env().
     env_allow: tuple[str, ...] = ()
+    # Files and directories its workers must not read. Only for a bin that
+    # enforces RINGER_DENY_READ, as engines/opencode-sandboxed.sh does.
+    deny_read: tuple[str, ...] = ()
 
     @property
     def process_name(self) -> str:
@@ -802,24 +805,26 @@ WORKER_ENV_ALLOW = (
     "LANG", "LC_ALL", "LC_CTYPE", "XDG_CONFIG_HOME", "CODEX_HOME",
 )
 # zsh reads its startup files from here instead of $HOME, so a worker's login
-# shell does not load back the keys those files export. Root-owned and empty.
-WORKER_ZDOTDIR = "/var/empty"
+# shell does not load back the keys those files export. bash and sh have no such
+# setting: list their startup files in deny_read.
+WORKER_ZDOTDIR = Path(__file__).resolve().parent / "engines" / "zsh"
 
 
-def worker_env(
-    engine: EngineConfig | None = None, deny_read: Iterable[str] = ()
-) -> dict[str, str]:
-    """The environment for a worker, or (without an engine) for a check, which
-    runs code a worker wrote. Every worker launch must go through here."""
+def worker_env(engine: EngineConfig | None = None) -> dict[str, str]:
+    """The environment for a worker, or (without an engine) for anything else
+    that touches files a worker wrote, such as a check. Every worker launch must
+    go through here."""
     names = WORKER_ENV_ALLOW + (engine.env_allow if engine else ())
     env = {name: os.environ[name] for name in names if name in os.environ}
-    env["ZDOTDIR"] = WORKER_ZDOTDIR
+    env["ZDOTDIR"] = str(WORKER_ZDOTDIR)
+    env["RINGER_WORKER_PATH"] = env.get("PATH", "")
     # Expanded at each launch, so a new backup copy matching a pattern counts.
-    # Seatbelt matches real paths. A plain path is kept even while missing.
+    # Seatbelt matches real paths. The entry itself is always listed: it may not
+    # exist yet, or its name may only look like a pattern.
     denied = {
         os.path.realpath(match)
-        for path in map(os.path.expanduser, deny_read)
-        for match in (glob.glob(path) if glob.has_magic(path) else [path])
+        for path in map(os.path.expanduser, engine.deny_read if engine else ())
+        for match in (path, *glob.glob(path, recursive=True, include_hidden=True))
     }
     if denied:
         env["RINGER_DENY_READ"] = "\n".join(sorted(denied))
@@ -1187,8 +1192,6 @@ class AppConfig:
     ticketed_task_types: frozenset[str] = DEFAULT_TICKETED_TASK_TYPES
     reuse_open_tab: bool = True
     worktree_expiry: WorktreeExpiryConfig = field(default_factory=WorktreeExpiryConfig)
-    # Files and directories workers must not read. See worker_env().
-    worker_deny_read: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, path: Path | None = None) -> "AppConfig":
@@ -1254,7 +1257,6 @@ class AppConfig:
             engine_bin_diagnostics=engine_bin_diagnostics,
             ticketed_task_types=ticketed_task_types,
             worktree_expiry=load_worktree_expiry_config(data.get("worktree_expiry")),
-            worker_deny_read=load_worker_deny_read(data.get("worker_deny_read")),
         )
 
 
@@ -1310,14 +1312,6 @@ def load_worktree_expiry_config(raw: Any) -> WorktreeExpiryConfig:
         roots=paths("roots"),
         auto=auto,
     )
-
-
-def load_worker_deny_read(raw: Any) -> tuple[str, ...]:
-    paths = as_string_tuple(raw, key="worker_deny_read")
-    for path in paths:
-        if not os.path.isabs(os.path.expanduser(path)) or "\n" in path:
-            raise ValueError(f"worker_deny_read entries must be absolute or ~ paths, got {path!r}")
-    return paths
 
 
 def self_update_state_path(state_dir: Path) -> Path:
@@ -1911,9 +1905,19 @@ def load_engines(raw: Any) -> dict[str, EngineConfig]:
                 raise ValueError(
                     f"engines.{clean_name}.env_allow takes exact variable names, got {variable!r}"
                 )
+        deny_read = as_string_tuple(
+            section.get("deny_read", list(base.deny_read) if base else []),
+            key=f"engines.{clean_name}.deny_read",
+        )
+        for path in deny_read:
+            if not os.path.isabs(os.path.expanduser(path)) or "\n" in path:
+                raise ValueError(
+                    f"engines.{clean_name}.deny_read takes absolute or ~ paths, got {path!r}"
+                )
         engines[clean_name] = EngineConfig(
             name=clean_name,
             env_allow=env_allow,
+            deny_read=deny_read,
             bin=bin_path,
             token_scale=token_scale,
             price_in_per_mtok=price_in,
@@ -3089,9 +3093,11 @@ class StateWriter:
         max_parallel: int = 1,
         artifact: ArtifactConfig | None = None,
         path: Path | None = None,
+        repo: Path | None = None,
     ) -> None:
         self.run_id = run_id
         self.run_name = run_name
+        self.repo = repo
         self.identity = identity
         self.engines = engines
         self.started_at = started_at
@@ -3243,6 +3249,7 @@ class StateWriter:
             return {
                 "run_id": self.run_id,
                 "run_name": self.run_name,
+                "repo": str(self.repo) if self.repo else None,
                 "identity": self.identity,
                 "state": "finished" if self.finished else "live",
                 "pid": self.pid,
@@ -4190,8 +4197,13 @@ def _expiry_sh(
             input=input,
             capture_output=True,
             timeout=timeout,
+            # Only gh needs the caller's sign-in. The rest works on trees workers
+            # wrote, where git config can name a program for git to run.
             env={
-                **{k: v for k, v in os.environ.items() if k not in _EXPIRY_SCRUB_ENV},
+                **(
+                    {k: v for k, v in os.environ.items() if k not in _EXPIRY_SCRUB_ENV}
+                    if args[0] == "gh" else worker_env()
+                ),
                 **(env or {}),
             },
         )
@@ -4262,7 +4274,7 @@ def _git_common_dir(path: Path) -> Path | None:
 
 
 def _run_record_taskdirs(state_dir: Path) -> dict[str, dict[str, Any]]:
-    """realpath(taskdir) -> {run_id, run_ids, task} from every run record Ringer kept.
+    """realpath(taskdir) -> {run_id, run_ids, task, run_repo} from every run record Ringer kept.
 
     run_id prefers a record whose task had no setup_error: a re-run that failed
     with "taskdir already exists" did not create the tree.
@@ -4281,8 +4293,12 @@ def _run_record_taskdirs(state_dir: Path) -> dict[str, dict[str, Any]]:
             taskdir = task.get("taskdir") if isinstance(task, dict) else None
             if not (isinstance(taskdir, str) and taskdir):
                 continue
-            entry = found.setdefault(os.path.realpath(taskdir), {"run_id": None, "run_ids": [], "task": ""})
+            entry = found.setdefault(
+                os.path.realpath(taskdir), {"run_id": None, "run_ids": [], "task": "", "run_repo": None}
+            )
             entry["run_ids"].append(run_id)
+            if isinstance(data.get("repo"), str):
+                entry["run_repo"] = data["repo"]
             if entry["run_id"] is None and not task.get("setup_error"):
                 entry["run_id"] = run_id
                 entry["task"] = str(task.get("key") or "")
@@ -4455,12 +4471,14 @@ def _expiry_candidates(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Registered linked worktrees in scope, plus every registered worktree path (for nesting)."""
     recorded = _run_record_taskdirs(state_dir)
+    # The repo comes from the run record, never from the tree: a worker can point
+    # its tree's .git at a repo of its own, whose config names programs for git
+    # to run. Trees from records without a repo are found through config.repos.
     repos: dict[str, Path] = {}
-    for taskdir in recorded:
-        if os.path.isfile(os.path.join(taskdir, ".git")):
-            common = _git_common_dir(Path(taskdir))
-            if common is not None:
-                repos.setdefault(str(common), Path(taskdir))
+    for run_repo in {e["run_repo"] for path, e in recorded.items() if e["run_repo"] and os.path.isdir(path)}:
+        common = _git_common_dir(Path(run_repo))
+        if common is not None:
+            repos.setdefault(str(common), Path(run_repo))
     adopt_repos: set[str] = set()
     for repo in config.repos:
         common = _git_common_dir(repo)
@@ -4542,12 +4560,15 @@ def _ignored_files(tree: Path) -> tuple[list[bytes] | None, list[str]]:
     return kept, big
 
 
-def _worktree_hazard(tree: Path) -> str | None:
+def _worktree_hazard(tree: Path, common_dir: str) -> str | None:
     """Why this tree holds state the archive cannot capture, or None."""
     rc, out, _ = _expiry_sh(["git", "-C", str(tree), "rev-parse", "--absolute-git-dir"])
     if rc != 0:
         return "cannot inspect git dir"
     git_dir = Path(out.decode("utf-8", errors="surrogateescape").strip())
+    # See _expiry_candidates. Before any git command that would run a program.
+    if os.path.dirname(os.path.realpath(git_dir)) != os.path.join(common_dir, "worktrees"):
+        return "git dir is not this repo's"
     rc, _, _ = _expiry_sh(["git", "-C", str(tree), "rev-parse", "--verify", "-q", "HEAD"])
     if rc != 0:
         return "unborn or invalid HEAD"
@@ -4898,7 +4919,7 @@ def _expire_worktrees_locked(
                 if hit or (cand.get("head") and cand["head"] in pr_oids):
                     result["reason"] = f"open PR on {hit or 'HEAD ' + str(cand['head'])[:12]}"
                     continue
-            hazard = _worktree_hazard(Path(path))
+            hazard = _worktree_hazard(Path(path), cand["common_dir"])
             if hazard:
                 result["reason"] = hazard
                 continue
@@ -11474,6 +11495,14 @@ class Verifier:
         return candidate if candidate.is_absolute() else taskdir / candidate
 
     @staticmethod
+    def _links_out(taskdir: Path, source: Path) -> bool:
+        """A path in the task dir that leads out of it. Ringer reads outside the
+        worker's sandbox, so copying one could hand over a file it was denied."""
+        return _is_within(os.path.abspath(source), os.path.abspath(taskdir)) and not _is_within(
+            os.path.realpath(source), os.path.realpath(taskdir)
+        )
+
+    @staticmethod
     async def _run_check(command: str, cwd: Path, timeout: int | None = None) -> tuple[int | None, bool, str]:
         # None resolves to the current CHECK_TIMEOUT_S at call time (not a
         # def-time default), so callers that mutate the module global — and
@@ -11567,6 +11596,7 @@ class RingerRunner:
             self.lock,
             max_parallel=manifest.max_parallel,
             artifact=config.artifact,
+            repo=manifest.repo if manifest.worktrees else None,
         )
         self.dashboard = (
             Dashboard(
@@ -12024,6 +12054,9 @@ class RingerRunner:
                 continue
             if not source.is_file():
                 continue
+            if Verifier._links_out(runtime.taskdir, source):
+                notes.append(f"{source.name} was not copied because it links outside the task folder.")
+                continue
             if stat.st_size > DELIVERABLE_MAX_BYTES:
                 notes.append(
                     f"{source.name} was not copied because it is larger than 20 MB "
@@ -12120,7 +12153,7 @@ class RingerRunner:
         report_dir = (runtime.log_path.parent / f"{runtime.log_path.stem}.reports").resolve()
         for report_name in TASK_REPORT_FILENAMES:
             source = runtime.taskdir / report_name
-            if not source.exists():
+            if not source.exists() or Verifier._links_out(runtime.taskdir, source):
                 continue
             target = report_dir / report_name
             try:
@@ -12298,7 +12331,7 @@ class RingerRunner:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     cwd=str(runtime.taskdir),
-                    env=worker_env(engine, self.config.worker_deny_read),
+                    env=worker_env(engine),
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,

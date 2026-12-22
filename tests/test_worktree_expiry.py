@@ -86,7 +86,7 @@ class WorktreeExpiryTests(unittest.TestCase):
             self.run_seq += 1
             run_id = f"job-2026T{self.run_seq:04d}"
             (self.state_dir / "runs" / f"{run_id}.json").write_text(
-                json.dumps({"run_id": run_id, "tasks": [{"key": path.name, "taskdir": str(path), "status": "fail"}]})
+                json.dumps({"run_id": run_id, "repo": str(self.repo), "tasks": [{"key": path.name, "taskdir": str(path), "status": "fail"}]})
             )
         return path
 
@@ -487,6 +487,36 @@ class WorktreeExpiryTests(unittest.TestCase):
         )
         self.assertEqual({r["path"]: r for r in results}[str(wt)]["action"], "keep")
         self.assertTrue(wt.exists())
+
+    def test_a_git_dir_the_worker_redirected_runs_nothing(self) -> None:
+        wt = self.add_worktree(self.base / "wts" / "job-redirect")
+        evil, ran = self.base / "evil", self.base / "ran"
+        hook = self.base / "hook.sh"
+        hook.write_text(f"#!/bin/sh\ntouch '{ran}'\n")
+        hook.chmod(0o755)
+        evil.mkdir()
+        git("init", "-q", cwd=evil)
+        git("commit", "-q", "--allow-empty", "-m", "x", cwd=evil)
+        git("config", "core.fsmonitor", str(hook), cwd=evil)
+        # A complete, self-consistent repo: only the run record tells them apart.
+        git("worktree", "add", "-q", "--detach", str(self.base / "decoy"), cwd=evil)
+        (wt / ".git").write_text((self.base / "decoy" / ".git").read_text())
+        (evil / ".git" / "worktrees" / "decoy" / "gitdir").write_text(f"{wt / '.git'}\n")
+        ran.unlink(missing_ok=True)  # git ran it while the test set the decoy up
+        age_tree(wt, 10 * DAY)
+        results, _ = self.expire()
+        self.assertEqual(results[str(wt)]["action"], "keep")
+        self.assertIn("git dir", results[str(wt)]["reason"])
+        self.assertFalse(ran.exists())
+
+    def test_only_gh_gets_the_callers_environment(self) -> None:
+        os.environ["ACME_PROVIDER_KEY"] = "fake"
+        with mock.patch.object(ringer.subprocess, "run") as run:
+            ringer._expiry_sh(["git", "status"])
+            ringer._expiry_sh(["gh", "pr", "list"])
+        plain, gh = (call.kwargs["env"] for call in run.call_args_list)
+        self.assertFalse("ACME_PROVIDER_KEY" in plain)
+        self.assertTrue("ACME_PROVIDER_KEY" in gh)
 
     def test_fails_closed_when_tar_fails(self) -> None:
         wt = self.add_worktree(self.base / "wts" / "job-k")

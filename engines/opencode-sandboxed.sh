@@ -6,7 +6,7 @@
 # prompts. This wrapper supplies the real containment: full network and reads,
 # writes confined to the task dir, a per-run scratch/cache dir, and OpenCode's
 # own state dirs. Reads are open except the paths in RINGER_DENY_READ (one per
-# line, set by ringer from worker_deny_read) and the login keychain. The scratch
+# line, set by ringer from the engine's deny_read) and the login keychain. The scratch
 # root also carries a private per-run XDG_DATA_HOME, which is what keeps
 # concurrent workers off one shared session database (see the comment on that
 # export below — it is a correctness fix for parallel runs).
@@ -32,6 +32,7 @@ if ! OPENCODE_BIN="$(command -v opencode)" || [ -z "$OPENCODE_BIN" ]; then
 fi
 
 if [ "$SANDBOX" = "0" ]; then
+  unset RINGER_DENY_READ
   # Full-access mode keeps OpenCode's real ~/.local/share/opencode, so it also
   # keeps the shared-session-DB contention documented below. Fine for a lone
   # full-access task; do not fan out several at once.
@@ -76,6 +77,9 @@ cat > "$PROFILE" <<'SBEOF'
   (literal "/dev/tty"))
 ; The login keychain holds the user's git and gh sign-in.
 (deny mach-lookup (global-name "com.apple.SecurityServer"))
+; Another app started or scripted from here would run outside this profile.
+(deny lsopen)
+(deny appleevent-send)
 SBEOF
 
 SB_PARAMS=(
@@ -86,12 +90,13 @@ SB_PARAMS=(
   -D "OC_CONFIG=$HOME/.config/opencode"
   -D "OC_BASE=$HOME/.opencode"
 )
-# Last matching rule wins, so these go after every allow.
+# Last matching rule wins, so these go after every allow. Writes too, or a file
+# in a writable folder could be renamed to a path no rule names.
 n=0
 while IFS= read -r denied; do
   [ -n "$denied" ] || continue
   SB_PARAMS+=(-D "DENY$n=$denied")
-  echo "(deny file-read* (subpath (param \"DENY$n\")))" >> "$PROFILE"
+  echo "(deny file-read* file-write* (subpath (param \"DENY$n\")))" >> "$PROFILE"
   n=$((n + 1))
 done <<< "${RINGER_DENY_READ:-}"
 unset RINGER_DENY_READ

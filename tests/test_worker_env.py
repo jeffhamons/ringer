@@ -59,6 +59,8 @@ class WorkerEnvTests(unittest.TestCase):
     def run_ringer(self, engine_lines: str = "") -> Path:
         home = self.root / "home"
         home.mkdir()
+        # zsh only: bash and sh read $HOME whatever the environment says, so for
+        # them the startup files have to be in deny_read (see DenyReadTests).
         for name in (".zshenv", ".zprofile", ".zshrc", ".zlogin"):
             (home / name).write_text(f"export FROM_STARTUP={SHELL_FAKE}\n", encoding="utf-8")
         worker = self.root / "worker.py"
@@ -102,6 +104,14 @@ class WorkerEnvTests(unittest.TestCase):
         self.assertEqual(str(self.root / "home"), seen["HOME"])
         self.assertEqual(os.environ["PATH"], seen["PATH"])
 
+    @unittest.skipUnless(shutil.which("zsh"), "needs zsh")
+    def test_zsh_login_shell_keeps_the_path_ringer_passed(self) -> None:
+        with mock.patch.dict(os.environ, {"PATH": f"{self.root}:/usr/bin:/bin"}):
+            env = ringer.worker_env()
+        out = subprocess.run([shutil.which("zsh"), "-lc", "print -r -- $PATH"], env=env,
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
+        self.assertEqual(f"{self.root}:/usr/bin:/bin", out.strip())
+
     def test_env_allow_passes_that_engine_its_key_and_nothing_else(self) -> None:
         taskdir = self.run_ringer('env_allow = ["ACME_PROVIDER_KEY"]')
         seen = json.loads((taskdir / "seen.json").read_text(encoding="utf-8"))["env"]
@@ -110,6 +120,13 @@ class WorkerEnvTests(unittest.TestCase):
             self.assertFalse(name in seen, name)
         # The check runs worker-written code, so it does not get the key either.
         self.assertFalse("ACME_PROVIDER_KEY" in (taskdir / "check.json").read_text(encoding="utf-8"))
+
+    def test_only_the_engine_that_lists_files_is_handed_the_list(self) -> None:
+        taskdir = self.run_ringer(f'deny_read = ["{self.root}/keys"]')
+        seen = json.loads((taskdir / "seen.json").read_text(encoding="utf-8"))["env"]
+        self.assertEqual(f"{self.root}/keys", seen["RINGER_DENY_READ"])
+        self.assertFalse("RINGER_DENY_READ" in (taskdir / "check.json").read_text(encoding="utf-8"))
+        self.assertFalse("RINGER_DENY_READ" in ringer.worker_env(engine()))
 
     def test_env_allow_must_be_exact_variable_names(self) -> None:
         for bad in ('"*"', '"ACME_*"', '""', '"A=B"', "3"):
@@ -142,18 +159,39 @@ class DenyReadTests(unittest.TestCase):
         (self.root / "keys" / "a.env").write_text("fake-file-value\n", encoding="utf-8")
         (self.root / "work").mkdir()
 
-    def test_patterns_expand_links_resolve_and_missing_paths_stay_listed(self) -> None:
+    def denied(self, *paths: str) -> set[str]:
+        return set(ringer.worker_env(engine(deny_read=paths))["RINGER_DENY_READ"].splitlines())
+
+    def test_patterns_links_dotfiles_and_missing_paths(self) -> None:
         (self.root / "link").symlink_to(self.root / "keys")
-        env = ringer.worker_env(deny_read=(f"{self.root}/key*", f"{self.root}/link", f"{self.root}/later"))
-        self.assertEqual({str(self.root / "keys"), str(self.root / "later")},
-                         set(env["RINGER_DENY_READ"].splitlines()))
-        self.assertFalse("RINGER_DENY_READ" in ringer.worker_env())
+        (self.root / "keys" / "deep" / "er").mkdir(parents=True)
+        (self.root / "keys" / "deep" / "er" / ".env").touch()
+        (self.root / "old [bak]").mkdir()
+        r = str(self.root)
+        self.assertIn(f"{r}/keys", self.denied(f"{r}/key*"))
+        self.assertEqual({f"{r}/keys"}, self.denied(f"{r}/link"))
+        self.assertEqual({f"{r}/later"}, self.denied(f"{r}/later"))
+        self.assertEqual({f"{r}/old [bak]"}, self.denied(f"{r}/old [bak]"))
+        self.assertIn(f"{r}/keys/deep/er/.env", self.denied(f"{r}/**/.env"))
+        self.assertIn(f"{r}/keys/deep/er/.env", self.denied(f"{r}/keys/deep/er/*"))
 
     def test_relative_paths_are_rejected(self) -> None:
         path = self.root / "bad.toml"
-        path.write_text('worker_deny_read = ["secrets.env"]\n', encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "worker_deny_read"):
+        path.write_text("[engines.x]\nargs_template = ['a']\ndeny_read = ['secrets.env']\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "deny_read"):
             ringer.AppConfig.load(path)
+
+    def test_a_link_out_of_the_task_folder_is_not_collected(self) -> None:
+        work = self.root / "work"
+        (work / "real.md").touch()
+        (work / "inside.md").symlink_to("real.md")
+        (work / "out.md").symlink_to(self.root / "keys" / "a.env")
+        links_out = ringer.Verifier._links_out
+        self.assertFalse(links_out(work, work / "real.md"))
+        self.assertFalse(links_out(work, work / "inside.md"))
+        self.assertTrue(links_out(work, work / "out.md"))
+        # An absolute path the manifest names is the author's choice.
+        self.assertFalse(links_out(work, self.root / "keys" / "a.env"))
 
     @unittest.skipUnless(sys.platform == "darwin" and shutil.which("sandbox-exec"), "macOS Seatbelt only")
     def test_opencode_wrapper_blocks_denied_files_by_every_route(self) -> None:
@@ -167,11 +205,16 @@ class DenyReadTests(unittest.TestCase):
             cp -c '{denied}' clone; cat clone
             ln '{denied}' hard; cat hard
             ln -s '{denied}' soft; cat soft
+            mv '{self.root}/work/held.env' moved; cat moved
+            bash -lc 'echo "login=[$FROM_STARTUP]"'
+            security find-generic-password -s ringer-test-made-up 2>&1 | sed 's/^/keychain: /'
             echo "deny-list=[${{RINGER_DENY_READ:-}}]"
             cat ../open.txt
             echo written > out.txt
             """), encoding="utf-8")
         fake.chmod(0o755)
+        (self.root / "work" / "held.env").write_text("fake-held-value\n", encoding="utf-8")
+        (self.root / ".bash_profile").write_text(f"export FROM_STARTUP={SHELL_FAKE}\n", encoding="utf-8")
         (self.root / "open.txt").write_text("still-readable\n", encoding="utf-8")
         wrapper = str(ROOT / "engines" / "opencode-sandboxed.sh")
         base = {**ringer.worker_env(), "PATH": f"{bindir}:{os.environ['PATH']}", "HOME": str(self.root)}
@@ -181,13 +224,23 @@ class DenyReadTests(unittest.TestCase):
                                   env={**base, **extra}, capture_output=True, text=True, timeout=60)
             return proc.stdout
 
-        blocked = go(RINGER_DENY_READ=f"{self.root / 'keys'}\n{self.root / 'later'}")
-        self.assertNotIn("fake-file-value", blocked)
+        blocked = go(RINGER_DENY_READ="\n".join(
+            str(self.root / name) for name in ("keys", "later", "work/held.env", ".bash_profile")))
+        for value in ("fake-file-value", "fake-held-value", SHELL_FAKE):
+            self.assertNotIn(value, blocked)
+        # security(1) words it differently when the keychain cannot be reached.
+        unreachable = "SecKeychainSearchCreateFromAttributes"
+        self.assertIn(unreachable, blocked)
+        outside = subprocess.run(["security", "find-generic-password", "-s", "ringer-test-made-up"],
+                                 env=base, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertNotIn(unreachable, outside.stderr)
         self.assertIn("deny-list=[]", blocked)
         self.assertIn("still-readable", blocked)
         self.assertTrue((self.root / "work" / "out.txt").is_file())
         # Control: without the list the same worker reads the file.
-        self.assertIn("fake-file-value", go())
+        control = go()
+        for value in ("fake-file-value", "fake-held-value", SHELL_FAKE):
+            self.assertIn(value, control)
 
 
 if __name__ == "__main__":

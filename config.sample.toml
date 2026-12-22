@@ -22,10 +22,6 @@ dashboard_port_base = 8787
 # still fail unless this is true.
 allow_full_access = false
 
-# Files and directories workers must not read (absolute or ~ paths, globs allowed).
-# Applied by engines/opencode-sandboxed.sh; Codex and Grok use their own sandboxes.
-# worker_deny_read = ["~/.ssh", "~/.aws", "~/.config/gh", "~/.netrc", "~/.zsh_history"]
-
 [hud]
 port = 8700
 # Reuse an open Ringside tab instead of opening another; --force-open overrides this.
@@ -52,8 +48,9 @@ reuse_open_tab = true
 # a 50 MB+ ignored file are kept. Branches are never deleted. `./ringer.py expire-worktrees --dry-run` shows what would go.
 # idle_days = 7
 # auto = true            # false: only the explicit command runs; or set RINGER_NO_WORKTREE_EXPIRY=1
-# Ringer's own task worktrees are always in scope. To also expire worktrees an
-# orchestrator made by hand, list the repo and the roots they live under:
+# Ringer's own task worktrees are in scope once their run record names the repo
+# (list the repo below for older runs). To also expire worktrees an orchestrator
+# made by hand, list the repo and the roots they live under:
 # repos = ["~/projects/my-repo"]
 # roots = ["~/my-repo-worktrees"]
 
@@ -206,6 +203,10 @@ model_report_regex = "(?m)^model:[ \\t]*([^ \\t\\r\\n]+)[ \\t]*\\r?$"
 # Uncomment and set an absolute path for `bin` to enable.
 # [engines.opencode]
 # bin = "/absolute/path/to/ringer/engines/opencode-sandboxed.sh"
+# # Files its workers must not read (absolute or ~ paths, globs allowed). Only the
+# # wrapper above enforces this. Shell startup files belong here if yours export keys.
+# deny_read = ["~/.zshenv", "~/.zprofile", "~/.zshrc", "~/.bash_profile", "~/.bashrc", "~/.profile",
+#              "~/.ssh", "~/.aws", "~/.config/gh", "~/.git-credentials", "~/.netrc", "~/.zsh_history"]
 # args_template = [
 #   "{taskdir}",
 #   "{access_args}",
