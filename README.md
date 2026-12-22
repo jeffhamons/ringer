@@ -491,12 +491,15 @@ Ringer can optionally load per-model steering profiles, prepend applicable worke
 
 ## Hard-won invariants
 
-Four rules are baked into every worker invocation. They all cost us real debugging hours; you get them for free:
+Five rules are baked into every worker invocation. They all cost us real debugging hours; you get them for free:
 
 1. **stdin is always closed** (`< /dev/null`) — headless CLI agents hang forever waiting on a TTY that isn't there.
 2. **Sandbox mode is always explicit** — default sandboxes silently resolve to read-only in temp directories and block every artifact write.
 3. **Verification executes the artifact** — an agent's own "done" is not evidence. Exit codes are.
 4. **Raw output only** — logs and eval rows carry verbatim worker output, never a summary. Anything that needs judgment reads the raw data.
+5. **Workers start from an empty environment** — they get `HOME`, `PATH`, locale and the like, plus the exact names in their engine's `env_allow` (normally that provider's key). Checks run worker-written code, so they get the same set without `env_allow`. zsh is pointed at an empty startup directory, so a login shell does not load your exports back. If a worker used to rely on a variable you export, add its name to `env_allow`.
+
+An environment is not the only place keys live. `worker_deny_read` in config.toml lists files and directories that `engines/opencode-sandboxed.sh` keeps workers from reading; that wrapper also blocks the login keychain, so workers cannot use your saved git or gh sign-in. Codex and Grok bring their own sandboxes and ignore `worker_deny_read`: for Grok, put the same paths in a `deny` list under a custom profile in `~/.grok/sandbox.toml` and name that profile in `sandbox_args`. A worker can always read its own provider's credential, and nothing here limits its network access.
 
 ## Contributors
 

@@ -22,6 +22,10 @@ dashboard_port_base = 8787
 # still fail unless this is true.
 allow_full_access = false
 
+# Files and directories workers must not read (absolute or ~ paths, globs allowed).
+# Applied by engines/opencode-sandboxed.sh; Codex and Grok use their own sandboxes.
+# worker_deny_read = ["~/.ssh", "~/.aws", "~/.config/gh", "~/.netrc", "~/.zsh_history"]
+
 [hud]
 port = 8700
 # Reuse an open Ringside tab instead of opening another; --force-open overrides this.
@@ -100,6 +104,10 @@ args_template = [
   "{taskdir}",
   "{spec}",
 ]
+
+# Workers do not inherit your environment. Name any extra variable this engine
+# needs, normally only its provider's key. Exact names, no wildcards.
+# env_allow = ["MY_PROVIDER_API_KEY"]
 
 # Never rely on an engine's default sandbox. Be explicit.
 sandbox_args = ["--sandbox", "workspace-write"]

@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import glob
 import hashlib
 import json
 import math
@@ -783,10 +784,46 @@ class EngineConfig:
     # Optional structured token parser; "claude-json" reads Claude Code's
     # single-line `--output-format json` result object instead of token_regex.
     token_format: str | None = None
+    # Exact names of the extra environment variables this engine's workers get,
+    # normally just its provider's key. See worker_env().
+    env_allow: tuple[str, ...] = ()
 
     @property
     def process_name(self) -> str:
         return Path(self.bin).name or self.name
+
+
+# Workers run models we do not control, on code we have not read, so they start
+# from an empty environment plus these names and their engine's env_allow. An
+# allow-list, not a deny-list: a credential added next month is held back without
+# anyone remembering to list it.
+WORKER_ENV_ALLOW = (
+    "HOME", "USER", "LOGNAME", "SHELL", "PATH", "TMPDIR", "TERM", "TZ",
+    "LANG", "LC_ALL", "LC_CTYPE", "XDG_CONFIG_HOME", "CODEX_HOME",
+)
+# zsh reads its startup files from here instead of $HOME, so a worker's login
+# shell does not load back the keys those files export. Root-owned and empty.
+WORKER_ZDOTDIR = "/var/empty"
+
+
+def worker_env(
+    engine: EngineConfig | None = None, deny_read: Iterable[str] = ()
+) -> dict[str, str]:
+    """The environment for a worker, or (without an engine) for a check, which
+    runs code a worker wrote. Every worker launch must go through here."""
+    names = WORKER_ENV_ALLOW + (engine.env_allow if engine else ())
+    env = {name: os.environ[name] for name in names if name in os.environ}
+    env["ZDOTDIR"] = WORKER_ZDOTDIR
+    # Expanded at each launch, so a new backup copy matching a pattern counts.
+    # Seatbelt matches real paths. A plain path is kept even while missing.
+    denied = {
+        os.path.realpath(match)
+        for path in map(os.path.expanduser, deny_read)
+        for match in (glob.glob(path) if glob.has_magic(path) else [path])
+    }
+    if denied:
+        env["RINGER_DENY_READ"] = "\n".join(sorted(denied))
+    return env
 
 
 @dataclass(frozen=True)
@@ -1150,6 +1187,8 @@ class AppConfig:
     ticketed_task_types: frozenset[str] = DEFAULT_TICKETED_TASK_TYPES
     reuse_open_tab: bool = True
     worktree_expiry: WorktreeExpiryConfig = field(default_factory=WorktreeExpiryConfig)
+    # Files and directories workers must not read. See worker_env().
+    worker_deny_read: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, path: Path | None = None) -> "AppConfig":
@@ -1215,6 +1254,7 @@ class AppConfig:
             engine_bin_diagnostics=engine_bin_diagnostics,
             ticketed_task_types=ticketed_task_types,
             worktree_expiry=load_worktree_expiry_config(data.get("worktree_expiry")),
+            worker_deny_read=load_worker_deny_read(data.get("worker_deny_read")),
         )
 
 
@@ -1270,6 +1310,14 @@ def load_worktree_expiry_config(raw: Any) -> WorktreeExpiryConfig:
         roots=paths("roots"),
         auto=auto,
     )
+
+
+def load_worker_deny_read(raw: Any) -> tuple[str, ...]:
+    paths = as_string_tuple(raw, key="worker_deny_read")
+    for path in paths:
+        if not os.path.isabs(os.path.expanduser(path)) or "\n" in path:
+            raise ValueError(f"worker_deny_read entries must be absolute or ~ paths, got {path!r}")
+    return paths
 
 
 def self_update_state_path(state_dir: Path) -> Path:
@@ -1854,8 +1902,18 @@ def load_engines(raw: Any) -> dict[str, EngineConfig]:
 
         price_in = _price("price_in_per_mtok")
         price_out = _price("price_out_per_mtok")
+        env_allow = as_string_tuple(
+            section.get("env_allow", list(base.env_allow) if base else []),
+            key=f"engines.{clean_name}.env_allow",
+        )
+        for variable in env_allow:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable):
+                raise ValueError(
+                    f"engines.{clean_name}.env_allow takes exact variable names, got {variable!r}"
+                )
         engines[clean_name] = EngineConfig(
             name=clean_name,
+            env_allow=env_allow,
             bin=bin_path,
             token_scale=token_scale,
             price_in_per_mtok=price_in,
@@ -2242,6 +2300,7 @@ def codex_route_process(engine: EngineConfig, taskdir: Path, *command: str) -> s
             [engine.bin, *command, *CODEX_FIRST_PARTY_ARGS],
             cwd=taskdir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, timeout=CODEX_ROUTE_TIMEOUT_S, check=True,
+            env=worker_env(engine),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ValueError("native Codex route metadata is unavailable") from exc
@@ -2264,7 +2323,7 @@ def native_codex_model_list(engine: EngineConfig, taskdir: Path) -> list[dict[st
         [engine.bin, "app-server", "--listen", "stdio://", *CODEX_FIRST_PARTY_ARGS],
         cwd=taskdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         env={
-            **os.environ,
+            **worker_env(engine),
             "LOG_FORMAT": "json",
             "RUST_LOG": "codex_otel.log_only=info,codex_models_manager=info",
         },
@@ -11424,6 +11483,7 @@ class Verifier:
         proc = await asyncio.create_subprocess_shell(
             command,
             cwd=str(cwd),
+            env=worker_env(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -12238,6 +12298,7 @@ class RingerRunner:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     cwd=str(runtime.taskdir),
+                    env=worker_env(engine, self.config.worker_deny_read),
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,

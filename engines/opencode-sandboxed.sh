@@ -5,9 +5,11 @@
 # flag (required for headless runs) disables ALL of its interactive approval
 # prompts. This wrapper supplies the real containment: full network and reads,
 # writes confined to the task dir, a per-run scratch/cache dir, and OpenCode's
-# own state dirs. The scratch root also carries a private per-run XDG_DATA_HOME,
-# which is what keeps concurrent workers off one shared session database (see the
-# comment on that export below — it is a correctness fix for parallel runs).
+# own state dirs. Reads are open except the paths in RINGER_DENY_READ (one per
+# line, set by ringer from worker_deny_read) and the login keychain. The scratch
+# root also carries a private per-run XDG_DATA_HOME, which is what keeps
+# concurrent workers off one shared session database (see the comment on that
+# export below — it is a correctness fix for parallel runs).
 #
 # Usage (as a ringer engine bin):
 #   opencode-sandboxed.sh <taskdir> [--no-sandbox] <opencode args...>
@@ -72,7 +74,27 @@ cat > "$PROFILE" <<'SBEOF'
   (literal "/dev/null")
   (literal "/dev/dtracehelper")
   (literal "/dev/tty"))
+; The login keychain holds the user's git and gh sign-in.
+(deny mach-lookup (global-name "com.apple.SecurityServer"))
 SBEOF
+
+SB_PARAMS=(
+  -D "TASKDIR=$TASKDIR_REAL"
+  -D "SCRATCH=$SCRATCH"
+  -D "OC_SHARE=$HOME/.local/share/opencode"
+  -D "OC_STATE=$HOME/.local/state/opencode"
+  -D "OC_CONFIG=$HOME/.config/opencode"
+  -D "OC_BASE=$HOME/.opencode"
+)
+# Last matching rule wins, so these go after every allow.
+n=0
+while IFS= read -r denied; do
+  [ -n "$denied" ] || continue
+  SB_PARAMS+=(-D "DENY$n=$denied")
+  echo "(deny file-read* (subpath (param \"DENY$n\")))" >> "$PROFILE"
+  n=$((n + 1))
+done <<< "${RINGER_DENY_READ:-}"
+unset RINGER_DENY_READ
 
 export TMPDIR="$SCRATCH"
 export XDG_CACHE_HOME="$SCRATCH/cache"
@@ -100,14 +122,7 @@ fi
 # Run as a child (not exec) so the EXIT trap fires and cleans up the profile +
 # scratch dir even on the success path; propagate the child's exit status.
 set +e
-/usr/bin/sandbox-exec \
-  -D "TASKDIR=$TASKDIR_REAL" \
-  -D "SCRATCH=$SCRATCH" \
-  -D "OC_SHARE=$HOME/.local/share/opencode" \
-  -D "OC_STATE=$HOME/.local/state/opencode" \
-  -D "OC_CONFIG=$HOME/.config/opencode" \
-  -D "OC_BASE=$HOME/.opencode" \
-  -f "$PROFILE" "$OPENCODE_BIN" "$@" < /dev/null
+/usr/bin/sandbox-exec "${SB_PARAMS[@]}" -f "$PROFILE" "$OPENCODE_BIN" "$@" < /dev/null
 status=$?
 set -e
 exit "$status"

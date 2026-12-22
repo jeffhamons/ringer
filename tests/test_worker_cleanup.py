@@ -52,7 +52,7 @@ class WorkerCleanupTests(unittest.IsolatedAsyncioTestCase):
         helper.write_text(HELPER_SOURCE, encoding="utf-8")
         engine = ringer.EngineConfig("fixture", sys.executable, (str(helper),), (), ())
         runner = object.__new__(ringer.RingerRunner)
-        runner.config = SimpleNamespace(engines={"fixture": engine}, allow_full_access=False,
+        runner.config = SimpleNamespace(engines={"fixture": engine}, allow_full_access=False, worker_deny_read=(),
                                         steering=ringer.SteeringConfig())
         runner.lock = threading.RLock()
         runner.active_processes = {}

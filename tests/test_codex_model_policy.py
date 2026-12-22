@@ -508,7 +508,7 @@ else:
                 "-c", "model_reasoning_effort=xhigh",
             ]).tasks[0]
             runner = object.__new__(ringer.RingerRunner)
-            runner.config = SimpleNamespace(engines={"codex": engine}, allow_full_access=False,
+            runner.config = SimpleNamespace(engines={"codex": engine}, allow_full_access=False, worker_deny_read=(),
                                             steering=ringer.SteeringConfig())
             runner.lock = threading.RLock()
             runner.active_processes = {}
