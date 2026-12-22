@@ -4193,23 +4193,15 @@ def _expiry_sh(
     if args[0] == "git":
         # Either setting can name a script inside a tree a worker wrote.
         args = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args[1:]]
+    # Only gh needs the caller's sign-in. The rest works on trees workers wrote.
+    child = (
+        {k: v for k, v in os.environ.items() if k not in _EXPIRY_SCRUB_ENV} if args[0] == "gh" else worker_env()
+    )
+    # A relative entry would find programs inside the tree.
+    child["PATH"] = os.pathsep.join(p for p in child.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(p))
+    child.update(env or {})
     try:
-        result = subprocess.run(
-            args,
-            cwd=cwd,
-            input=input,
-            capture_output=True,
-            timeout=timeout,
-            # Only gh needs the caller's sign-in. The rest works on trees workers
-            # wrote, where git config can name a program for git to run.
-            env={
-                **(
-                    {k: v for k, v in os.environ.items() if k not in _EXPIRY_SCRUB_ENV}
-                    if args[0] == "gh" else worker_env()
-                ),
-                **(env or {}),
-            },
-        )
+        result = subprocess.run(args, cwd=cwd, input=input, capture_output=True, timeout=timeout, env=child)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, b"", str(exc).encode()
     return result.returncode, result.stdout, result.stderr
@@ -4601,11 +4593,16 @@ def _worktree_hazard(tree: Path, git_dir: Path | None) -> str | None:
     pointer = pointer.removeprefix("gitdir: ").removesuffix("\n")
     if os.path.realpath(tree / pointer) != os.path.realpath(git_dir):  # `worktree remove` would refuse it
         return ".git does not point at its git dir in the repo"
-    # A filter command can be a script in the tree, so a worker's version of it.
-    rc, out, _ = _tree_git(tree, git_dir, "config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process)$")
-    custom = [name for name in out.decode(errors="replace").splitlines() if not name.startswith("filter.lfs.")]
-    if rc not in (0, 1) or custom:
-        return f"repo has a custom git filter ({custom[0]})" if custom else "cannot read git config"
+    # These commands can be a script in the tree, so a worker's version of it.
+    rc, out, _ = _tree_git(
+        tree, git_dir, "config", "-z", "--get-regexp", r"^(filter\..*\.(clean|process)|hook\..*\.command)$"
+    )
+    if rc not in (0, 1):  # 1: none set
+        return "cannot read git config"
+    for item in (x for x in out.decode(errors="replace").split("\0") if x):
+        name, _, command = item.partition("\n")
+        if not (name.startswith("filter.") and command.startswith("git-lfs ")):
+            return f"repo config runs a custom command ({name})"
     rc, _, _ = _tree_git(tree, git_dir, "rev-parse", "--verify", "-q", "HEAD")
     if rc != 0:
         return "unborn or invalid HEAD"

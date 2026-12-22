@@ -524,13 +524,32 @@ class WorktreeExpiryTests(unittest.TestCase):
         self.assertEqual(results[str(wt)]["action"], "expired")
         self.assertFalse(ran.exists())
 
-    def test_a_repo_with_a_custom_filter_is_kept(self) -> None:
-        git("config", "filter.strip.clean", "./strip.sh", cwd=self.repo)
+    def test_a_repo_whose_config_runs_a_custom_command_is_kept(self) -> None:
         wt = self.add_worktree(self.base / "wts" / "job-filter")
         age_tree(wt, 10 * DAY)
-        results, _ = self.expire()
-        self.assertEqual(results[str(wt)]["action"], "keep")
-        self.assertIn("custom git filter", results[str(wt)]["reason"])
+        for name in ("filter.strip.clean", "filter.lfs.clean", "hook.fmt.command"):
+            with self.subTest(name=name):
+                git("config", name, "./tools/run.sh", cwd=self.repo)
+                results, _ = self.expire()
+                self.assertEqual(results[str(wt)]["action"], "keep")
+                self.assertIn(name, results[str(wt)]["reason"])
+                git("config", "--unset", name, cwd=self.repo)
+        git("config", "filter.lfs.clean", "git-lfs clean -- %f", cwd=self.repo)
+        results, _ = self.expire(dry_run=True)
+        self.assertEqual(results[str(wt)]["action"], "would-expire")
+
+    def test_a_program_inside_the_tree_is_not_found_through_path(self) -> None:
+        script, ran = self.planted_script()
+        wt = self.add_worktree(self.base / "wts" / "job-path")
+        (wt / "bin").mkdir()
+        for tool in ("git", "tar"):
+            shutil.copy2(script, wt / "bin" / tool)
+        shutil.copy2(script, wt / "git")
+        age_tree(wt, 10 * DAY)
+        with mock.patch.dict(os.environ, {"PATH": f"./bin{os.pathsep}{os.pathsep}{os.environ['PATH']}"}):
+            results, _ = self.expire()
+        self.assertEqual(results[str(wt)]["action"], "expired")
+        self.assertFalse(ran.exists())
 
     def test_only_gh_gets_the_callers_environment(self) -> None:
         os.environ["ACME_PROVIDER_KEY"] = "fake"
