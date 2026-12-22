@@ -140,6 +140,22 @@ class WorkerEnvTests(unittest.TestCase):
             if path.is_file() and not path.is_symlink():
                 self.assertFalse(b"fake-outside-value" in path.read_bytes(), str(path))
 
+    def test_a_retry_does_not_write_through_a_log_the_worker_linked_out(self) -> None:
+        outside = self.root / "outside.txt"
+        outside.write_text("untouched\n", encoding="utf-8")
+        self.run_ringer(expect="second", worker=f"""
+            import os, pathlib
+            if pathlib.Path("first").exists():
+                pathlib.Path("second").write_text("done")
+            else:
+                pathlib.Path("first").touch()
+                os.unlink("worker.log")
+                os.symlink({str(outside)!r}, "worker.log")
+            print("worker output")
+        """)
+        self.assertEqual("untouched\n", outside.read_text(encoding="utf-8"))
+        self.assertIn("worker output", (self.root / "work" / "probe" / "worker.log").read_text(encoding="utf-8"))
+
     def test_env_allow_must_be_exact_variable_names(self) -> None:
         for bad in ('"*"', '"ACME_*"', '""', '"A=B"', "3"):
             with self.subTest(bad=bad):
@@ -227,8 +243,15 @@ class DenyReadTests(unittest.TestCase):
             echo "deny-list=[${{RINGER_DENY_READ:-}}]"
             cat ../open.txt
             echo written > out.txt
+            echo planted > "$HOME/.opencode/bin/opencode"
+            mv "$HOME/.opencode" "$TMPDIR/base"
+            ln -sf '{denied}' "$HOME/.local/share/opencode/auth.json"
+            mv '{self.root}/work' "$TMPDIR/work" && ln -s '{self.root}' '{self.root}/work'
             """), encoding="utf-8")
         fake.chmod(0o755)
+        (self.root / ".opencode" / "bin").mkdir(parents=True)
+        (self.root / ".local" / "share" / "opencode").mkdir(parents=True)
+        (self.root / ".local" / "share" / "opencode" / "auth.json").write_text("{}", encoding="utf-8")
         (self.root / "work" / "held.env").write_text("fake-held-value\n", encoding="utf-8")
         (self.root / ".bash_profile").write_text(f"export FROM_STARTUP={SHELL_FAKE}\n", encoding="utf-8")
         (self.root / "open.txt").write_text("still-readable\n", encoding="utf-8")
@@ -253,6 +276,10 @@ class DenyReadTests(unittest.TestCase):
         self.assertIn("deny-list=[]", blocked)
         self.assertIn("still-readable", blocked)
         self.assertTrue((self.root / "work" / "out.txt").is_file())
+        # Nothing a retry or the user would trust has been replaced.
+        self.assertFalse((self.root / "work").is_symlink())
+        self.assertFalse((self.root / ".local" / "share" / "opencode" / "auth.json").is_symlink())
+        self.assertEqual([], list((self.root / ".opencode" / "bin").iterdir()))
         # Control: without the list the same worker reads the file.
         control = go()
         for value in ("fake-file-value", "fake-held-value", SHELL_FAKE):

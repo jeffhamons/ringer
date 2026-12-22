@@ -65,7 +65,6 @@ cat > "$PROFILE" <<'SBEOF'
 (allow file-write*
   (subpath (param "TASKDIR"))
   (subpath (param "SCRATCH"))
-  (subpath (param "OC_SHARE"))
   (subpath (param "OC_STATE"))
   (subpath (param "OC_CONFIG"))
   (subpath (param "OC_BASE")))
@@ -75,6 +74,10 @@ cat > "$PROFILE" <<'SBEOF'
   (literal "/dev/null")
   (literal "/dev/dtracehelper")
   (literal "/dev/tty"))
+; What this script trusts on a retry, or the user runs later, must not be
+; replaceable: the task folder itself, and the opencode program.
+(deny file-write-unlink (literal (param "TASKDIR")) (literal (param "OC_BASE")))
+(deny file-write* (subpath (string-append (param "OC_BASE") "/bin")))
 ; The login keychain holds the user's git and gh sign-in.
 (deny mach-lookup (global-name "com.apple.SecurityServer"))
 ; Another app started or scripted from here would run outside this profile.
@@ -85,7 +88,6 @@ SBEOF
 SB_PARAMS=(
   -D "TASKDIR=$TASKDIR_REAL"
   -D "SCRATCH=$SCRATCH"
-  -D "OC_SHARE=$HOME/.local/share/opencode"
   -D "OC_STATE=$HOME/.local/state/opencode"
   -D "OC_CONFIG=$HOME/.config/opencode"
   -D "OC_BASE=$HOME/.opencode"

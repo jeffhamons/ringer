@@ -527,9 +527,15 @@ class WorktreeExpiryTests(unittest.TestCase):
     def test_a_repo_whose_config_runs_a_custom_command_is_kept(self) -> None:
         wt = self.add_worktree(self.base / "wts" / "job-filter")
         age_tree(wt, 10 * DAY)
-        for name in ("filter.strip.clean", "filter.lfs.clean", "hook.fmt.command"):
-            with self.subTest(name=name):
-                git("config", name, "./tools/run.sh", cwd=self.repo)
+        for name, command in (
+            ("filter.strip.clean", "./run.sh"),
+            ("filter.lfs.clean", "./run.sh"),
+            ("filter.lfs.clean", "git-lfs clean -- %f | ./run.sh"),
+            ("lfs.extension.x.clean", "./run.sh"),
+            ("hook.fmt.command", "./run.sh"),
+        ):
+            with self.subTest(name=name, command=command):
+                git("config", name, command, cwd=self.repo)
                 results, _ = self.expire()
                 self.assertEqual(results[str(wt)]["action"], "keep")
                 self.assertIn(name, results[str(wt)]["reason"])
@@ -537,6 +543,20 @@ class WorktreeExpiryTests(unittest.TestCase):
         git("config", "filter.lfs.clean", "git-lfs clean -- %f", cwd=self.repo)
         results, _ = self.expire(dry_run=True)
         self.assertEqual(results[str(wt)]["action"], "would-expire")
+
+    def test_a_signature_check_runs_nothing(self) -> None:
+        script, ran = self.planted_script()
+        wt = self.add_worktree(self.base / "wts" / "job-signed")
+        raw = git("cat-file", "commit", "HEAD", cwd=wt).replace("\n\n", "\ngpgsig -----BEGIN PGP SIGNATURE-----\n made-up\n\n", 1)
+        (self.base / "commit").write_text(raw)
+        git("reset", "-q", "--hard", git("hash-object", "-t", "commit", "-w", str(self.base / "commit"), cwd=wt).strip(), cwd=wt)
+        shutil.copy2(script, wt / "gpg.sh")
+        git("config", "log.showSignature", "true", cwd=self.repo)
+        git("config", "gpg.program", "./gpg.sh", cwd=self.repo)
+        age_tree(wt, 10 * DAY)
+        results, _ = self.expire()
+        self.assertEqual(results[str(wt)]["action"], "expired")
+        self.assertFalse(ran.exists())
 
     def test_a_program_inside_the_tree_is_not_found_through_path(self) -> None:
         script, ran = self.planted_script()

@@ -44,7 +44,7 @@ from html import escape as html_escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, BinaryIO, Iterable
 
 
 TOOL_NAME = "ringer"
@@ -4595,13 +4595,13 @@ def _worktree_hazard(tree: Path, git_dir: Path | None) -> str | None:
         return ".git does not point at its git dir in the repo"
     # These commands can be a script in the tree, so a worker's version of it.
     rc, out, _ = _tree_git(
-        tree, git_dir, "config", "-z", "--get-regexp", r"^(filter\..*\.(clean|process)|hook\..*\.command)$"
+        tree, git_dir, "config", "-z", "--get-regexp", r"^(filter\..*\.(clean|process)|hook\..*\.command|lfs\.extension\..*\.clean)$"
     )
     if rc not in (0, 1):  # 1: none set
         return "cannot read git config"
     for item in (x for x in out.decode(errors="replace").split("\0") if x):
         name, _, command = item.partition("\n")
-        if not (name.startswith("filter.") and command.startswith("git-lfs ")):
+        if command not in ("git-lfs clean -- %f", "git-lfs filter-process", "git-lfs filter-process --skip"):
             return f"repo config runs a custom command ({name})"
     rc, _, _ = _tree_git(tree, git_dir, "rev-parse", "--verify", "-q", "HEAD")
     if rc != 0:
@@ -4740,7 +4740,7 @@ def _archive_worktree(
     # plus every reflog entry and per-worktree ref with commits on no branch.
     rc, out, _ = git("rev-parse", "HEAD")
     head = out.decode().strip() if need(rc == 0, "rev-parse HEAD") else ""
-    rc, out, _ = git("reflog", "--format=%H", "HEAD")
+    rc, out, _ = git("rev-list", "-g", "HEAD")  # not `reflog`: log.showSignature runs gpg.program
     need(rc == 0, "reflog")
     reflog = out.decode().split()
     rc, out, _ = git("for-each-ref", "--format=%(objectname)", "refs/worktree/", "refs/bisect/", "refs/rewritten/")
@@ -11932,7 +11932,7 @@ class RingerRunner:
                     runtime.final_verdict = "INFRA"
                     runtime.ended_at_monotonic = time.monotonic()
                 with contextlib.suppress(Exception):
-                    append_text(
+                    append_worker_log(
                         runtime.log_path,
                         f"[ringer.py] engine '{runtime.task.engine}' already "
                         "hit a spawn failure this run — not spawning this "
@@ -12012,7 +12012,7 @@ class RingerRunner:
                     with self.lock:
                         self.infra_failed_engines.add(runtime.task.engine)
                     with contextlib.suppress(Exception):
-                        append_text(
+                        append_worker_log(
                             runtime.log_path,
                             "[ringer.py] engine spawn failure "
                             f"(rc={worker.returncode}, no tokens): the worker "
@@ -12100,7 +12100,7 @@ class RingerRunner:
                 shutil.copy2(source, target)
                 copied_size = target.stat().st_size
             except OSError as exc:
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] deliverable copy failed for {source.name}: {exc}\n",
                 )
@@ -12152,7 +12152,7 @@ class RingerRunner:
             stdout, _ = await proc.communicate()
             if proc.returncode != 0:
                 message = stdout.decode("utf-8", errors="replace")
-                append_text(runtime.log_path, f"[ringer.py] git worktree add failed:\n{message}\n")
+                append_worker_log(runtime.log_path, f"[ringer.py] git worktree add failed:\n{message}\n")
                 return False, message.strip() or "git worktree add failed"
             return True, None
         taskdir.mkdir(parents=True, exist_ok=True)
@@ -12177,7 +12177,7 @@ class RingerRunner:
         stdout, _ = await proc.communicate()
         if proc.returncode != 0:
             message = stdout.decode("utf-8", errors="replace")
-            append_text(runtime.log_path, f"[ringer.py] git worktree remove failed:\n{message}\n")
+            append_worker_log(runtime.log_path, f"[ringer.py] git worktree remove failed:\n{message}\n")
 
     def _snapshot_worktree_reports(self, runtime: TaskRuntime) -> None:
         copied: dict[str, Path] = {}
@@ -12191,7 +12191,7 @@ class RingerRunner:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
             except OSError as exc:
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] report snapshot failed for {report_name}: {exc}\n",
                 )
@@ -12211,7 +12211,7 @@ class RingerRunner:
         # The worker log is where every other surface (HUD activity,
         # log_tail, post-mortems) looks first — leave the reason there too.
         with contextlib.suppress(Exception):
-            append_text(
+            append_worker_log(
                 runtime.log_path,
                 f"[ringer.py] task setup failed before any worker could "
                 f"spawn: {error}\n",
@@ -12316,7 +12316,7 @@ class RingerRunner:
             with self.lock:
                 runtime.steering = steering_state
             with contextlib.suppress(Exception):
-                append_text(log_path, steering_line)
+                append_worker_log(log_path, steering_line)
         if is_codex and effective_model_from_command(cmd[:-1], allow_attached=True) != model:
             return WorkerResult(returncode=None, timed_out=False, tokens=None,
                                 error="Codex worker command did not bind the resolved current Sol")
@@ -12336,7 +12336,7 @@ class RingerRunner:
             )
             for part in cmd
         ]
-        append_text(
+        append_worker_log(
             log_path,
             "\n"
             f"[ringer.py] attempt {attempt} started {datetime.now(timezone.utc).isoformat()}\n"
@@ -12349,7 +12349,7 @@ class RingerRunner:
         async with contextlib.AsyncExitStack() as stack:
             final_path = None
             try:
-                log_fh = stack.enter_context(log_path.open("ab"))
+                log_fh = stack.enter_context(open_worker_log(log_path))
                 if is_codex:
                     completion_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="ringer-codex-"))
                     final_path = Path(completion_dir) / "last-message"
@@ -12439,12 +12439,12 @@ class RingerRunner:
             )
         )
         if timed_out:
-            append_text(log_path, f"\n[ringer.py] worker timed out after {runtime.task.timeout_s}s\n")
-        append_text(log_path, f"[ringer.py] attempt {attempt} exited rc={proc.returncode}\n")
+            append_worker_log(log_path, f"\n[ringer.py] worker timed out after {runtime.task.timeout_s}s\n")
+        append_worker_log(log_path, f"[ringer.py] attempt {attempt} exited rc={proc.returncode}\n")
         if route_error or completion_error:
-            append_text(log_path, f"[ringer.py] {route_error or completion_error}\n")
+            append_worker_log(log_path, f"[ringer.py] {route_error or completion_error}\n")
         if engine_down_reason is not None:
-            append_text(
+            append_worker_log(
                 log_path,
                 f"[ringer.py] engine-down detected ({engine_down_reason}); marking "
                 + (
@@ -12517,7 +12517,7 @@ class RingerRunner:
             # The task record (run JSON) still carries the full attempt state;
             # only the per-model scoreboard is protected here.
             with contextlib.suppress(Exception):
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     "[ringer.py] no model evidence for this attempt "
                     f"(rc={worker.returncode}, tokens={worker.tokens}, "
@@ -12552,7 +12552,7 @@ class RingerRunner:
         expected_model = resolved_model if mismatch else None
         if mismatch:
             with contextlib.suppress(Exception):
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] identity: harness reported {reported_model} "
                     f"but manifest/config expected {resolved_model}\n",
@@ -12691,7 +12691,7 @@ class RingerRunner:
             append_text(path, json.dumps(row, sort_keys=True) + "\n")
         except Exception as exc:
             with contextlib.suppress(Exception):
-                append_text(
+                append_worker_log(
                     runtime.log_path,
                     f"[ringer.py] steering: observation write failed {exc}\n",
                 )
@@ -14044,6 +14044,19 @@ async def run_baseline(manifest: Manifest, *, config: AppConfig) -> int:
         "against something no model can satisfy — fix the check before spawning."
     )
     return 0
+
+
+def open_worker_log(path: Path) -> BinaryIO:
+    """Append to a log a worker may have swapped for a link to some other file."""
+    if path.is_symlink():
+        path.unlink()
+    return open(path, "ab", opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NOFOLLOW", 0), 0o666))
+
+
+def append_worker_log(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open_worker_log(path) as fh:
+        fh.write(text.encode("utf-8"))
 
 
 def append_text(path: Path, text: str) -> None:
