@@ -4190,6 +4190,9 @@ def _expiry_sh(
     timeout: float = 600,
     env: dict[str, str] | None = None,
 ) -> tuple[int, bytes, bytes]:
+    if args[0] == "git":
+        # Either setting can name a script inside a tree a worker wrote.
+        args = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args[1:]]
     try:
         result = subprocess.run(
             args,
@@ -4297,10 +4300,9 @@ def _run_record_taskdirs(state_dir: Path) -> dict[str, dict[str, Any]]:
                 os.path.realpath(taskdir), {"run_id": None, "run_ids": [], "task": "", "run_repo": None}
             )
             entry["run_ids"].append(run_id)
-            if isinstance(data.get("repo"), str):
-                entry["run_repo"] = data["repo"]
             if entry["run_id"] is None and not task.get("setup_error"):
                 entry["run_id"] = run_id
+                entry["run_repo"] = data["repo"] if isinstance(data.get("repo"), str) else None
                 entry["task"] = str(task.get("key") or "")
     for entry in found.values():
         if entry["run_id"] is None:
@@ -4310,6 +4312,18 @@ def _run_record_taskdirs(state_dir: Path) -> dict[str, dict[str, Any]]:
 
 def _is_within(path: str, ancestor: str) -> bool:
     return path == ancestor or path.startswith(ancestor.rstrip("/") + "/")
+
+
+def _links_out(taskdir: Path, source: Path) -> bool:
+    """A path in the task dir that leads out of it. Ringer reads outside the
+    worker's sandbox, so copying one could hand over a file it was denied.
+
+    Only the folder's parent is resolved: resolving the folder itself would
+    follow a link the worker put in its place.
+    """
+    root = os.path.abspath(taskdir)
+    real_root = os.path.join(os.path.realpath(os.path.dirname(root)), os.path.basename(root))
+    return _is_within(os.path.abspath(source), root) and not _is_within(os.path.realpath(source), real_root)
 
 
 def _expiry_slug(path: Path) -> str:
@@ -4516,7 +4530,7 @@ def _expiry_candidates(
                     "path": raw_path,
                     "real": real,
                     "repo": main,
-                    "common_dir": common,
+                    "git_dir": _worktree_git_dir(Path(raw_path), common),
                     "branch": branch.removeprefix("refs/heads/") if isinstance(branch, str) else None,
                     "head": entry.get("HEAD") if isinstance(entry.get("HEAD"), str) else None,
                     "locked": "locked" in entry,
@@ -4528,10 +4542,28 @@ def _expiry_candidates(
     return candidates, registered
 
 
-def _ignored_files(tree: Path) -> tuple[list[bytes] | None, list[str]]:
+def _worktree_git_dir(tree: Path, common_dir: str) -> Path | None:
+    """The tree's admin dir, looked up in the repo. Never ask the tree: a worker wrote it."""
+    for admin in sorted(Path(common_dir, "worktrees").glob("*")):
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            dot_git = admin / (admin / "gitdir").read_text(encoding="utf-8").removesuffix("\n")
+            if os.path.realpath(dot_git.parent) == os.path.realpath(tree):
+                return admin
+    return None
+
+
+def _tree_git(
+    tree: Path, git_dir: Path, *args: str, env: dict[str, str] | None = None, input: bytes | None = None
+) -> tuple[int, bytes, bytes]:
+    """git on a tree a worker wrote, told which repo it belongs to so its .git is never read."""
+    where = {"GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(tree)}
+    return _expiry_sh(["git", *args], cwd=tree, env={**where, **(env or {})}, input=input)
+
+
+def _ignored_files(tree: Path, git_dir: Path) -> tuple[list[bytes] | None, list[str]]:
     """(non-cache ignored files to archive, ignored files too big to archive); None on error."""
-    rc, out, _ = _expiry_sh(
-        ["git", "-C", str(tree), "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]
+    rc, out, _ = _tree_git(
+        tree, git_dir, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"
     )
     if rc != 0:
         return None, []
@@ -4560,16 +4592,21 @@ def _ignored_files(tree: Path) -> tuple[list[bytes] | None, list[str]]:
     return kept, big
 
 
-def _worktree_hazard(tree: Path, common_dir: str) -> str | None:
+def _worktree_hazard(tree: Path, git_dir: Path | None) -> str | None:
     """Why this tree holds state the archive cannot capture, or None."""
-    rc, out, _ = _expiry_sh(["git", "-C", str(tree), "rev-parse", "--absolute-git-dir"])
-    if rc != 0:
-        return "cannot inspect git dir"
-    git_dir = Path(out.decode("utf-8", errors="surrogateescape").strip())
-    # See _expiry_candidates. Before any git command that would run a program.
-    if os.path.dirname(os.path.realpath(git_dir)) != os.path.join(common_dir, "worktrees"):
-        return "git dir is not this repo's"
-    rc, _, _ = _expiry_sh(["git", "-C", str(tree), "rev-parse", "--verify", "-q", "HEAD"])
+    if git_dir is None:
+        return "cannot find its git dir in the repo"
+    dot_git = tree / ".git"
+    pointer = dot_git.read_text(encoding="utf-8", errors="surrogateescape") if dot_git.is_file() else ""
+    pointer = pointer.removeprefix("gitdir: ").removesuffix("\n")
+    if os.path.realpath(tree / pointer) != os.path.realpath(git_dir):  # `worktree remove` would refuse it
+        return ".git does not point at its git dir in the repo"
+    # A filter command can be a script in the tree, so a worker's version of it.
+    rc, out, _ = _tree_git(tree, git_dir, "config", "--name-only", "--get-regexp", r"^filter\..*\.(clean|process)$")
+    custom = [name for name in out.decode(errors="replace").splitlines() if not name.startswith("filter.lfs.")]
+    if rc not in (0, 1) or custom:
+        return f"repo has a custom git filter ({custom[0]})" if custom else "cannot read git config"
+    rc, _, _ = _tree_git(tree, git_dir, "rev-parse", "--verify", "-q", "HEAD")
     if rc != 0:
         return "unborn or invalid HEAD"
     for name in _EXPIRY_IN_PROGRESS:
@@ -4577,10 +4614,10 @@ def _worktree_hazard(tree: Path, common_dir: str) -> str | None:
             return f"git operation in progress ({name})"
     if (git_dir / "modules").exists():
         return "has submodules"
-    rc, out, _ = _expiry_sh(["git", "-C", str(tree), "ls-files", "-u"])
+    rc, out, _ = _tree_git(tree, git_dir, "ls-files", "-u")
     if rc != 0 or out.strip():
         return "unmerged index entries (conflict)"
-    rc, out, _ = _expiry_sh(["git", "-C", str(tree), "ls-files", "-s", "-z"])
+    rc, out, _ = _tree_git(tree, git_dir, "ls-files", "-s", "-z")
     if rc != 0:
         return "cannot list index"
     for record in (r for r in out.split(b"\0") if r):
@@ -4589,7 +4626,7 @@ def _worktree_hazard(tree: Path, common_dir: str) -> str | None:
             sub = os.path.join(os.fsencode(tree), rel)
             if os.path.isdir(sub) and os.listdir(sub):
                 return "has a populated submodule"
-    rc, out, _ = _expiry_sh(["git", "-C", str(tree), "ls-files", "-v", "-z"])
+    rc, out, _ = _tree_git(tree, git_dir, "ls-files", "-v", "-z")
     if rc != 0:
         return "cannot list index flags"
     for record in (r for r in out.split(b"\0") if r):
@@ -4598,7 +4635,7 @@ def _worktree_hazard(tree: Path, common_dir: str) -> str | None:
         # status are blind to edits in these files, so a patch would miss them.
         if (tag.islower() or tag == b"S") and os.path.lexists(os.path.join(os.fsencode(tree), rel)):
             return "has skip-worktree/assume-unchanged files"
-    kept, big = _ignored_files(tree)
+    kept, big = _ignored_files(tree, git_dir)
     if kept is None:
         return "cannot list ignored files"
     if big:
@@ -4626,6 +4663,7 @@ def _archive_worktree(
     Every ref it creates is recorded in `created_refs` so a failed attempt can be undone.
     """
     tree = Path(cand["path"])
+    git_dir = cand["git_dir"]
     repo = str(cand["repo"])
     problems: list[str] = []
 
@@ -4635,7 +4673,7 @@ def _archive_worktree(
         return ok
 
     def git(*args: str, env: dict[str, str] | None = None, input: bytes | None = None) -> tuple[int, bytes, bytes]:
-        return _expiry_sh(["git", "-C", str(tree), *args], env=env, input=input)
+        return _tree_git(tree, git_dir, *args, env=env, input=input)
 
     git("update-index", "-q", "--refresh")  # stat-dirty entries would show as header-only diffs
     rc, status, _ = git("status", "--porcelain", "-uall")
@@ -4651,8 +4689,7 @@ def _archive_worktree(
     # Prove both patches rebuild what is on disk / in the index, using
     # throwaway index files (only the --refresh above touches the real index,
     # and only its stat data).
-    rc, out, _ = git("rev-parse", "--path-format=absolute", "--git-path", "index")
-    real_index = Path(out.decode("utf-8", errors="surrogateescape").strip()) if rc == 0 else None
+    real_index = git_dir / "index"
     with tempfile.TemporaryDirectory(prefix="ringer-expiry-") as scratch:
 
         def tree_from_patch(patch: Path, name: str) -> bytes | None:
@@ -4665,8 +4702,6 @@ def _archive_worktree(
             return out.strip() if rc == 0 else None
 
         def tree_from_index(name: str, *, add_worktree: bool) -> bytes | None:
-            if real_index is None:
-                return None
             copy = os.path.join(scratch, name)
             if real_index.exists():
                 shutil.copy2(real_index, copy)
@@ -4700,7 +4735,7 @@ def _archive_worktree(
     need(rc == 0, "list untracked")
     untracked = [x for x in out.split(b"\0") if x]
     tar("untracked.tar.gz", untracked)
-    ignored, big = _ignored_files(tree)
+    ignored, big = _ignored_files(tree, git_dir)
     need(ignored is not None and not big, "ignored files unarchivable")
     tar("ignored.tar.gz", ignored or [])
 
@@ -4911,7 +4946,7 @@ def _expire_worktrees_locked(
                 names = {cand["branch"]} if cand.get("branch") else set()
                 if cand.get("branch"):
                     rc, out, _ = _expiry_sh(
-                        ["git", "-C", path, "rev-parse", "--abbrev-ref", f"{cand['branch']}@{{upstream}}"], timeout=60
+                        ["git", "-C", repo_key, "rev-parse", "--abbrev-ref", f"{cand['branch']}@{{upstream}}"], timeout=60
                     )
                     if rc == 0 and b"/" in out:
                         names.add(out.decode().strip().split("/", 1)[1])
@@ -4919,7 +4954,7 @@ def _expire_worktrees_locked(
                 if hit or (cand.get("head") and cand["head"] in pr_oids):
                     result["reason"] = f"open PR on {hit or 'HEAD ' + str(cand['head'])[:12]}"
                     continue
-            hazard = _worktree_hazard(Path(path), cand["common_dir"])
+            hazard = _worktree_hazard(Path(path), cand["git_dir"])
             if hazard:
                 result["reason"] = hazard
                 continue
@@ -6722,6 +6757,13 @@ def render_task_links(
 
     task_key = str(task.get("key", "task"))
 
+    def readable(source: Path | None) -> bool:
+        return (
+            source is not None
+            and source.exists()
+            and not (taskdir_path is not None and _links_out(taskdir_path, source))
+        )
+
     report_paths = task.get("report_paths") or {}
     if not isinstance(report_paths, dict):
         report_paths = {}
@@ -6730,7 +6772,7 @@ def render_task_links(
         report_file = Path(str(report_value)) if report_value else None
         if report_file is None and taskdir_path is not None:
             report_file = taskdir_path / report_name
-        if report_file is not None and report_file.exists():
+        if readable(report_file):
             if renderer:
                 renderer.link_for_source(report_file, state=state, task_key=task_key, force=force_wrappers)
                 href = portable(renderer.wrapper_path(run_id=str(state.get("run_id") or "run"), task_key=task_key, source_name=report_file.name)) if not is_html_artifact(report_file) else portable(report_file)
@@ -6743,7 +6785,7 @@ def render_task_links(
     worker_log = Path(str(log_path)) if log_path else None
     if worker_log is None and taskdir_path is not None:
         worker_log = taskdir_path / "worker.log"
-    if worker_log is not None and worker_log.exists():
+    if readable(worker_log):
         if renderer:
             renderer.link_for_source(worker_log, state=state, task_key=task_key, force=force_wrappers)
             href = portable(renderer.wrapper_path(run_id=str(state.get("run_id") or "run"), task_key=task_key, source_name=worker_log.name))
@@ -11495,14 +11537,6 @@ class Verifier:
         return candidate if candidate.is_absolute() else taskdir / candidate
 
     @staticmethod
-    def _links_out(taskdir: Path, source: Path) -> bool:
-        """A path in the task dir that leads out of it. Ringer reads outside the
-        worker's sandbox, so copying one could hand over a file it was denied."""
-        return _is_within(os.path.abspath(source), os.path.abspath(taskdir)) and not _is_within(
-            os.path.realpath(source), os.path.realpath(taskdir)
-        )
-
-    @staticmethod
     async def _run_check(command: str, cwd: Path, timeout: int | None = None) -> tuple[int | None, bool, str]:
         # None resolves to the current CHECK_TIMEOUT_S at call time (not a
         # def-time default), so callers that mutate the module global — and
@@ -12054,7 +12088,7 @@ class RingerRunner:
                 continue
             if not source.is_file():
                 continue
-            if Verifier._links_out(runtime.taskdir, source):
+            if _links_out(runtime.taskdir, source):
                 notes.append(f"{source.name} was not copied because it links outside the task folder.")
                 continue
             if stat.st_size > DELIVERABLE_MAX_BYTES:
@@ -12153,7 +12187,7 @@ class RingerRunner:
         report_dir = (runtime.log_path.parent / f"{runtime.log_path.stem}.reports").resolve()
         for report_name in TASK_REPORT_FILENAMES:
             source = runtime.taskdir / report_name
-            if not source.exists() or Verifier._links_out(runtime.taskdir, source):
+            if not source.exists() or _links_out(runtime.taskdir, source):
                 continue
             target = report_dir / report_name
             try:
@@ -13683,7 +13717,7 @@ def read_dashboard_html() -> str:
 
 
 def tail_lines(path: Path, line_count: int) -> list[str]:
-    if line_count <= 0 or not path.exists():
+    if line_count <= 0 or path.is_symlink() or not path.exists():  # a worker can swap its log for a link
         return []
     try:
         with path.open("rb") as fh:
@@ -13698,7 +13732,7 @@ def tail_lines(path: Path, line_count: int) -> list[str]:
 
 
 def tail_file_text(path: Path, max_bytes: int) -> str:
-    if max_bytes <= 0 or not path.exists():
+    if max_bytes <= 0 or path.is_symlink() or not path.exists():
         return ""
     try:
         with path.open("rb") as fh:
@@ -13712,7 +13746,7 @@ def tail_file_text(path: Path, max_bytes: int) -> str:
 
 
 def tail_text(path: Path, max_bytes: int = 6000, line_count: int = 40) -> str:
-    if not path.exists():
+    if path.is_symlink() or not path.exists():  # a worker can swap its log for a link
         return ""
     try:
         with path.open("rb") as fh:

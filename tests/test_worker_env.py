@@ -56,21 +56,21 @@ class WorkerEnvTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
 
-    def run_ringer(self, engine_lines: str = "") -> Path:
+    def run_ringer(self, engine_lines: str = "", worker: str = WORKER, expect: str = "seen.json") -> Path:
         home = self.root / "home"
         home.mkdir()
         # zsh only: bash and sh read $HOME whatever the environment says, so for
         # them the startup files have to be in deny_read (see DenyReadTests).
         for name in (".zshenv", ".zprofile", ".zshrc", ".zlogin"):
             (home / name).write_text(f"export FROM_STARTUP={SHELL_FAKE}\n", encoding="utf-8")
-        worker = self.root / "worker.py"
-        worker.write_text(textwrap.dedent(WORKER), encoding="utf-8")
+        script = self.root / "worker.py"
+        script.write_text(textwrap.dedent(worker), encoding="utf-8")
         config = self.root / "config.toml"
         config.write_text(
             f'state_dir = "{self.root / "state"}"\n'
             '[engines.probe]\n'
             f'bin = "{sys.executable}"\n'
-            f'args_template = ["{worker}", "{{spec}}"]\n{engine_lines}\n',
+            f'args_template = ["{script}", "{{spec}}"]\n{engine_lines}\n',
             encoding="utf-8",
         )
         manifest = self.root / "manifest.json"
@@ -78,7 +78,7 @@ class WorkerEnvTests(unittest.TestCase):
         manifest.write_text(json.dumps({
             "run_name": "worker-env", "workdir": str(self.root / "work"), "max_parallel": 1,
             "tasks": [{"key": "probe", "engine": "probe", "check": check,
-                       "expect_files": ["seen.json"],
+                       "expect_files": [expect],
                        "spec": "Record which environment variable names this worker can see, "
                                "in its own process and in each new shell it starts."}],
         }), encoding="utf-8")
@@ -127,6 +127,18 @@ class WorkerEnvTests(unittest.TestCase):
         self.assertEqual(f"{self.root}/keys", seen["RINGER_DENY_READ"])
         self.assertFalse("RINGER_DENY_READ" in (taskdir / "check.json").read_text(encoding="utf-8"))
         self.assertFalse("RINGER_DENY_READ" in ringer.worker_env(engine()))
+
+    def test_a_run_shows_nothing_from_files_the_worker_linked_out(self) -> None:
+        (self.root / "outside.txt").write_text("fake-outside-value\n" * 3, encoding="utf-8")
+        self.run_ringer(expect="notes.md", worker=f"""
+            import os, pathlib
+            for name in ("report.md", "notes.md", "worker.log"):
+                pathlib.Path(name).unlink(missing_ok=True)
+                os.symlink({str(self.root / "outside.txt")!r}, name)
+        """)
+        for path in (self.root / "state").rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                self.assertFalse(b"fake-outside-value" in path.read_bytes(), str(path))
 
     def test_env_allow_must_be_exact_variable_names(self) -> None:
         for bad in ('"*"', '"ACME_*"', '""', '"A=B"', "3"):
@@ -186,12 +198,16 @@ class DenyReadTests(unittest.TestCase):
         (work / "real.md").touch()
         (work / "inside.md").symlink_to("real.md")
         (work / "out.md").symlink_to(self.root / "keys" / "a.env")
-        links_out = ringer.Verifier._links_out
+        links_out = ringer._links_out
         self.assertFalse(links_out(work, work / "real.md"))
         self.assertFalse(links_out(work, work / "inside.md"))
         self.assertTrue(links_out(work, work / "out.md"))
         # An absolute path the manifest names is the author's choice.
         self.assertFalse(links_out(work, self.root / "keys" / "a.env"))
+        # The folder itself swapped for a link.
+        work.rename(self.root / "moved")
+        work.symlink_to(self.root / "keys")
+        self.assertTrue(links_out(work, work / "a.env"))
 
     @unittest.skipUnless(sys.platform == "darwin" and shutil.which("sandbox-exec"), "macOS Seatbelt only")
     def test_opencode_wrapper_blocks_denied_files_by_every_route(self) -> None:
